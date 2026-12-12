@@ -17,7 +17,6 @@
         SizeChanged="OnSizeChanged"
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
         UseLayoutRounding="True"
-        ExtendClientAreaChromeHints="PreferSystemChrome"
         DragDrop.AllowDrop="True"
         ExtendClientAreaToDecorationsHint="True">
 
@@ -73,7 +72,7 @@
             <TextBox Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="7" Margin="3"
                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" VerticalContentAlignment="Center"
                      BorderThickness="1" BorderBrush="{DynamicResource SystemBaseMediumLowColor}" CornerRadius="3" IsReadOnly="True">
-                <TextBox.Watermark>Path to BD ROM</TextBox.Watermark>
+                <TextBox.PlaceholderText>Path to BD ROM</TextBox.PlaceholderText>
                 <TextBox.Text>
                     <Binding Path="Folder" FallbackValue=" " />
                 </TextBox.Text>
@@ -167,9 +166,9 @@
                         <Binding Path="PlaylistFiles.Count"></Binding>
                     </MultiBinding>
                 </DataGrid.IsEnabled>
-                <DataGrid.Items>
+                <DataGrid.ItemsSource>
                     <Binding Path="PlaylistFiles" />
-                </DataGrid.Items>
+                </DataGrid.ItemsSource>
                 <DataGrid.Columns>
                     <DataGridTemplateColumn Width="30*" SortMemberPath="PlayListName">
                         <DataGridTemplateColumn.Header>Playlist</DataGridTemplateColumn.Header>
@@ -265,9 +264,9 @@
                         <Binding Path="PlaylistFiles.Count"></Binding>
                     </MultiBinding>
                 </DataGrid.IsEnabled>
-                <DataGrid.Items>
+                <DataGrid.ItemsSource>
                     <Binding Path="StreamFiles" />
-                </DataGrid.Items>
+                </DataGrid.ItemsSource>
                 <DataGrid.Columns>
                     <DataGridTextColumn Width="30*">
                         <DataGridTextColumn.Header>Stream File</DataGridTextColumn.Header>
@@ -335,9 +334,9 @@
                         <Binding Path="PlaylistFiles.Count"></Binding>
                     </MultiBinding>
                 </DataGrid.IsEnabled>
-                <DataGrid.Items>
+                <DataGrid.ItemsSource>
                     <Binding Path="Streams" />
-                </DataGrid.Items>
+                </DataGrid.ItemsSource>
                 <DataGrid.Columns>
                     <DataGridTextColumn Width="25*">
                         <DataGridTextColumn.Header>Codec</DataGridTextColumn.Header>

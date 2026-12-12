@@ -1,6 +1,6 @@
 //============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
-// Copyright © 2010 Cinema Squid
+// Copyright Â© 2010 Cinema Squid
 //
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,19 +22,20 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
-using System.Reactive;
-using System.Reactive.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using Avalonia.Collections;
+using Avalonia.Controls;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using BDInfo.DataTypes;
 using BDInfo.Views;
 using BDInfoLib;
 using BDInfoLib.BDROM;
-using DynamicData.Binding;
-using MessageBox.Avalonia;
-using MessageBox.Avalonia.Enums;
+using MsBox.Avalonia;
+using MsBox.Avalonia.Enums;
 using ReactiveUI;
+using ReactiveUI.Primitives;
 
 namespace BDInfo.ViewModels;
 
@@ -56,7 +57,7 @@ public class ScanBDROMResult
 
 public class MainWindowViewModel : ViewModelBase
 {
-    public ReactiveCommand<Unit, Unit> OpenReportWindow { get; }
+    public ReactiveCommand<RxVoid, RxVoid> OpenReportWindow { get; }
 
     private BDROM _bdRom;
     public bool IsImage { get; set; }
@@ -333,10 +334,13 @@ public class MainWindowViewModel : ViewModelBase
 
     public MainWindowViewModel()
     {
-        this.WhenPropertyChanged(model => model.SelectedPlaylist, notifyOnInitialValue: false)
-            .Subscribe(model => { UpdatePlaylist(); });
+        PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(SelectedPlaylist))
+                UpdatePlaylist();
+        };
 
-        OpenReportWindow = ReactiveCommand.CreateFromObservable(OpenReportWindowImpl);
+        OpenReportWindow = ReactiveCommand.CreateFromTask(OpenReportWindowImpl);
     }
 
     public MainWindowViewModel(string[] args) : this()
@@ -364,16 +368,9 @@ public class MainWindowViewModel : ViewModelBase
 
         IsImage = false;
 
-        // TODO > Avalonia 11 preview 5 
-        //
-        // from Avalonia 11 preview 5 on this will be the correct way of getting file path
-        //
-        //var localPath = path.First().Path.LocalPath;
-        //SetPath(localPath);
-
-        // working up until Avalonia 11 preview 4
-        if (path.First().TryGetUri(out Uri localPath))
-            SetPath(localPath.LocalPath);
+        var localPath = path.First().TryGetLocalPath();
+        if (!string.IsNullOrEmpty(localPath))
+            SetPath(localPath);
     }
 
     public async void SelectIso()
@@ -394,16 +391,9 @@ public class MainWindowViewModel : ViewModelBase
 
         IsImage = true;
 
-        // TODO > Avalonia 11 preview 5
-        //
-        // from Avalonia 11 preview 5 on this will be the correct way of getting file path
-        //
-        //var localPath = path.First().Path.LocalPath;
-        //SetPath(localPath);
-
-        // working up until Avalonia 11 preview 4
-        if (path.First().TryGetUri(out Uri localPath))
-            SetPath(localPath.LocalPath);
+        var localPath = path.First().TryGetLocalPath();
+        if (!string.IsNullOrEmpty(localPath))
+            SetPath(localPath);
     }
 
     public void Rescan()
@@ -458,40 +448,46 @@ public class MainWindowViewModel : ViewModelBase
         }
     }
 
+    private static bool ShowScanErrorPrompt(string text)
+    {
+        async Task<ButtonResult> ShowAsync() =>
+            await MessageBoxManager.GetMessageBoxStandard(
+                    title: "BDInfo Scan Error",
+                    text: text,
+                    @enum: ButtonEnum.YesNo,
+                    icon: Icon.Error,
+                    windowStartupLocation: WindowStartupLocation.CenterOwner)
+                .ShowWindowDialogAsync(MainWindow.Instance);
+
+        var result = Dispatcher.UIThread.CheckAccess()
+            ? ShowAsync().GetAwaiter().GetResult()
+            : Dispatcher.UIThread.InvokeAsync(ShowAsync).GetAwaiter().GetResult();
+
+        return result == ButtonResult.Yes;
+    }
+
     private bool BdRomPlaylistFileScanError(TSPlaylistFile playlistFile, Exception ex)
     {
-        var result = MessageBoxManager.GetMessageBoxStandardWindow(
-            title: "BDInfo Scan Error",
-            text: $"An error occurred while scanning the playlist file {playlistFile.Name}.\r\n" +
-                  "The disc may be copy-protected or damaged.\r\n" +
-                  "Do you want to continue scanning the playlist files?",
-            ButtonEnum.YesNo, Icon.Error, Avalonia.Controls.WindowStartupLocation.CenterOwner)
-            .ShowDialog(MainWindow.Instance);
-        return result.Result == ButtonResult.Yes;
+        return ShowScanErrorPrompt(
+            $"An error occurred while scanning the playlist file {playlistFile.Name}.\r\n" +
+            "The disc may be copy-protected or damaged.\r\n" +
+            "Do you want to continue scanning the playlist files?");
     }
 
     private bool BdRomStreamFileScanError(TSStreamFile streamFile, Exception ex)
     {
-        var result = MessageBoxManager.GetMessageBoxStandardWindow(
-            title: "BDInfo Scan Error",
-            text: $"An error occurred while scanning the stream file {streamFile.Name}.\r\n" +
-                  "The disc may be copy-protected or damaged.\r\n" +
-                  "Do you want to continue scanning the stream files?", 
-            ButtonEnum.YesNo, Icon.Error, Avalonia.Controls.WindowStartupLocation.CenterOwner)
-            .ShowDialog(MainWindow.Instance);
-        return result.Result == ButtonResult.Yes;
+        return ShowScanErrorPrompt(
+            $"An error occurred while scanning the stream file {streamFile.Name}.\r\n" +
+            "The disc may be copy-protected or damaged.\r\n" +
+            "Do you want to continue scanning the stream files?");
     }
 
     private bool BdRomStreamClipFileScanError(TSStreamClipFile streamClipFile, Exception ex)
     {
-        var result = MessageBoxManager.GetMessageBoxStandardWindow(
-            title: "BDInfo Scan Error", 
-            text: $"An error occurred while scanning the stream clip file {streamClipFile.Name}.\r\n" +
-                  "The disc may be copy-protected or damaged.\r\n" +
-                  "Do you want to continue scanning the stream clip files?", 
-            ButtonEnum.YesNo, Icon.Error, Avalonia.Controls.WindowStartupLocation.CenterOwner)
-            .ShowDialog(MainWindow.Instance);
-        return result.Result == ButtonResult.Yes;
+        return ShowScanErrorPrompt(
+            $"An error occurred while scanning the stream clip file {streamClipFile.Name}.\r\n" +
+            "The disc may be copy-protected or damaged.\r\n" +
+            "Do you want to continue scanning the stream clip files?");
     }
 
     private void InitBDROMProgress(object sender, ProgressChangedEventArgs e)
@@ -499,7 +495,7 @@ public class MainWindowViewModel : ViewModelBase
         // ignored
     }
 
-    private void InitBDROMCompleted(object sender, RunWorkerCompletedEventArgs e)
+    private async void InitBDROMCompleted(object sender, RunWorkerCompletedEventArgs e)
     {
         IsPopupVisible = false;
 
@@ -507,11 +503,13 @@ public class MainWindowViewModel : ViewModelBase
         {
 
             var msg = $"{((Exception)e.Result).Message}";
-            MessageBoxManager.GetMessageBoxStandardWindow(
+            await MessageBoxManager.GetMessageBoxStandard(
                     title: "BDInfo Error",
                     text: msg,
-                    ButtonEnum.Ok, Icon.Error, Avalonia.Controls.WindowStartupLocation.CenterOwner)
-                .ShowDialog(MainWindow.Instance);
+                    @enum: ButtonEnum.Ok,
+                    icon: Icon.Error,
+                    windowStartupLocation: WindowStartupLocation.CenterOwner)
+                .ShowWindowDialogAsync(MainWindow.Instance);
             return;
         }
 
@@ -922,7 +920,7 @@ public class MainWindowViewModel : ViewModelBase
         }
     }
 
-    private void ScanBDROMCompleted(object sender, RunWorkerCompletedEventArgs e)
+    private async void ScanBDROMCompleted(object sender, RunWorkerCompletedEventArgs e)
     {
         IsScanRunning = false;
 
@@ -938,30 +936,33 @@ public class MainWindowViewModel : ViewModelBase
         if (_scanResult.ScanException != null)
         {
             var msg = $"{_scanResult.ScanException.Message}";
-            MessageBoxManager
-                .GetMessageBoxStandardWindow("BDInfo Error", msg, 
-                    ButtonEnum.Ok, Icon.Error, Avalonia.Controls.WindowStartupLocation.CenterOwner)
-                .ShowDialog(MainWindow.Instance);
+            await MessageBoxManager
+                .GetMessageBoxStandard("BDInfo Error", msg,
+                    ButtonEnum.Ok, Icon.Error,
+                    windowStartupLocation: WindowStartupLocation.CenterOwner)
+                .ShowWindowDialogAsync(MainWindow.Instance);
         }
         else
         {
             if (BDInfoSettings.AutosaveReport)
             {
-                OpenReportWindow.Execute();
+                await OpenReportWindowImpl();
             }
             else if (_scanResult.FileExceptions.Count > 0)
             {
-                MessageBoxManager
-                    .GetMessageBoxStandardWindow("BDInfo Scan", "Scan completed with errors (see report).",
-                        ButtonEnum.Ok, Icon.Warning, Avalonia.Controls.WindowStartupLocation.CenterOwner)
-                    .ShowDialog(MainWindow.Instance);
+                await MessageBoxManager
+                    .GetMessageBoxStandard("BDInfo Scan", "Scan completed with errors (see report).",
+                        ButtonEnum.Ok, Icon.Warning,
+                        windowStartupLocation: WindowStartupLocation.CenterOwner)
+                    .ShowWindowDialogAsync(MainWindow.Instance);
             }
             else
             {
-                MessageBoxManager
-                    .GetMessageBoxStandardWindow("BDInfo Scan", "Scan completed successfully.",
-                        ButtonEnum.Ok, Icon.Info, Avalonia.Controls.WindowStartupLocation.CenterOwner)
-                    .ShowDialog(MainWindow.Instance);
+                await MessageBoxManager
+                    .GetMessageBoxStandard("BDInfo Scan", "Scan completed successfully.",
+                        ButtonEnum.Ok, Icon.Info,
+                        windowStartupLocation: WindowStartupLocation.CenterOwner)
+                    .ShowWindowDialogAsync(MainWindow.Instance);
             }
         }
 
@@ -1063,7 +1064,7 @@ public class MainWindowViewModel : ViewModelBase
         }
     }
 
-    private IObservable<Unit> OpenReportWindowImpl()
+    private async Task OpenReportWindowImpl()
     {
         List<TSPlaylistFile> playlists = new();
 
@@ -1082,8 +1083,6 @@ public class MainWindowViewModel : ViewModelBase
             DataContext = new ReportWindowViewModel(_bdRom, playlists, _scanResult)
         };
 
-        reportWindow.ShowDialog(MainWindow.Instance);
-
-        return Observable.Return(Unit.Default);
+        await reportWindow.ShowDialog(MainWindow.Instance);
     }
 }

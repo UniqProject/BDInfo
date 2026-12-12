@@ -1,6 +1,6 @@
 //============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
-// Copyright © 2010 Cinema Squid
+// Copyright Â© 2010 Cinema Squid
 //
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -21,8 +21,8 @@ using System;
 using System.Globalization;
 using System.Threading;
 using Avalonia;
-using Avalonia.ReactiveUI;
 using BDInfoLib;
+using ReactiveUI.Avalonia;
 
 namespace BDInfo;
 
@@ -53,6 +53,6 @@ internal class Program
         return AppBuilder.Configure<App>()
             .UsePlatformDetect()
             .LogToTrace()
-            .UseReactiveUI();
+            .UseReactiveUI(_ => { });
     }
 }

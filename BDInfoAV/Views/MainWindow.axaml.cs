@@ -1,6 +1,6 @@
 //============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
-// Copyright © 2010 Cinema Squid
+// Copyright Â© 2010 Cinema Squid
 //
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -19,6 +19,7 @@
 
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Platform.Storage;
 using System.Linq;
 using BDInfo.ViewModels;
 
@@ -42,19 +43,21 @@ public partial class MainWindow : Window
         // Only allow Copy or Link as Drop Operations.
         e.DragEffects &= (DragDropEffects.Copy | DragDropEffects.Link);
 
-        // Only allow if the dragged data contains text or filenames.
-        if (!e.Data.Contains(DataFormats.FileNames))
+        // Only allow if the dragged data contains files.
+        if (!e.DataTransfer.Contains(DataFormat.File))
             e.DragEffects = DragDropEffects.None;
     }
 
     private void DropHandler(object sender, DragEventArgs e)
     {
-        if (!e.Data.Contains(DataFormats.FileNames)) return;
+        if (!e.DataTransfer.Contains(DataFormat.File)) return;
         if (DataContext is not MainWindowViewModel dataContext) return;
 
-        dataContext.Folder = e.Data.GetFileNames()!.First();
-        dataContext.Rescan();
+        var localPath = e.DataTransfer.TryGetFiles()?.FirstOrDefault()?.TryGetLocalPath();
+        if (string.IsNullOrEmpty(localPath)) return;
 
+        dataContext.Folder = localPath;
+        dataContext.Rescan();
     }
 
     private void OnPositionChanged(object sender, PixelPointEventArgs e)

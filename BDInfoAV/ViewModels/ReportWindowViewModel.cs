@@ -1,6 +1,6 @@
 //============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
-// Copyright © 2010 Cinema Squid
+// Copyright Â© 2010 Cinema Squid
 //
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -20,16 +20,17 @@
 
 using BDInfoLib.BDROM;
 using ReactiveUI;
+using ReactiveUI.Primitives;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Collections;
-using DynamicData.Binding;
-using System.Reactive;
+using Avalonia.Controls;
+using Avalonia.Input.Platform;
 using BDInfo.Views;
-using System.Reactive.Linq;
 
 namespace BDInfo.ViewModels;
 
@@ -117,7 +118,7 @@ public class ReportWindowViewModel : ViewModelBase
         set => this.RaiseAndSetIfChanged(ref _chartTypeIndex, value);
     }
 
-    public ReactiveCommand<Unit, Unit> OpenChartWindow { get; }
+    public ReactiveCommand<RxVoid, RxVoid> OpenChartWindow { get; }
 
     public ReportWindowViewModel()
     {
@@ -126,10 +127,13 @@ public class ReportWindowViewModel : ViewModelBase
 
     public ReportWindowViewModel(BDROM bdrom, IEnumerable<TSPlaylistFile> playlists, ScanBDROMResult scanResult)
     {
-        this.WhenPropertyChanged(model => model.SelectedPlaylist, notifyOnInitialValue: false)
-            .Subscribe(model => { UpdatePlaylist(); });
+        PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(SelectedPlaylist))
+                UpdatePlaylist();
+        };
 
-        OpenChartWindow = ReactiveCommand.CreateFromObservable(OpenChartWindowImpl);
+        OpenChartWindow = ReactiveCommand.CreateFromTask(OpenChartWindowImpl);
 
         _bdrom = bdrom;
         Playlists = new AvaloniaList<TSPlaylistFile>(playlists);
@@ -140,16 +144,14 @@ public class ReportWindowViewModel : ViewModelBase
         GenerateReport();
     }
 
-    private IObservable<Unit> OpenChartWindowImpl()
+    private async Task OpenChartWindowImpl()
     {
         var chartWindow = new ChartWindow(MainWindow.Instance.Position)
         {
             DataContext = new ChartWindowViewModel(ChartTypeIndex, SelectedPlaylist,  SelectedVideoStream.PID, SelectedAngle)
         };
 
-        chartWindow.ShowDialog(ReportWindow.Instance);
-
-        return Observable.Return(Unit.Default);
+        await chartWindow.ShowDialog(ReportWindow.Instance);
     }
 
     private void UpdatePlaylist()
@@ -170,8 +172,9 @@ public class ReportWindowViewModel : ViewModelBase
 
     public async void CopyReportToClipboard()
     {
-        if (Application.Current is { Clipboard: { } })
-            await Application.Current.Clipboard!.SetTextAsync(ReportText);
+        var clipboard = TopLevel.GetTopLevel(ReportWindow.Instance)?.Clipboard;
+        if (clipboard != null)
+            await clipboard.SetTextAsync(ReportText);
     }
 
     private void GenerateReport()

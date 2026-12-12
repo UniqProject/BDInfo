@@ -31,7 +31,7 @@
         <StackPanel Orientation="Horizontal">
             <CheckBox VerticalAlignment="Center" IsThreeState="False" Content="Filter playlists with length &lt;"
                       IsChecked="{Binding FilterShortPlaylists}"/>
-            <TextBox VerticalAlignment="Center" Watermark="sec" Width="50" Margin="5 0">
+            <TextBox VerticalAlignment="Center" PlaceholderText="sec" Width="50" Margin="5 0">
                 <TextBox.Text>
                     <Binding Path="FilterShortPlaylistsValue" FallbackValue="0" 
                              Converter="{StaticResource IntegerConverter}"/>

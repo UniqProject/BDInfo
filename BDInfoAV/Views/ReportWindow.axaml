@@ -14,8 +14,7 @@
         Height="{Binding WindowSize.Height}"
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
         UseLayoutRounding="True"
-        ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaChromeHints="PreferSystemChrome">
+        ExtendClientAreaToDecorationsHint="True">
     <Design.DataContext>
         <viewModels:ReportWindowViewModel />
     </Design.DataContext>
@@ -39,9 +38,9 @@
             <ComboBox Grid.Row="1" Grid.Column="0" Margin="5 0" MinHeight="20" 
                       HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch"
                       VerticalContentAlignment="Center" VerticalAlignment="Center">
-                <ComboBox.Items>
+                <ComboBox.ItemsSource>
                     <Binding Path="Playlists"/>
-                </ComboBox.Items>
+                </ComboBox.ItemsSource>
                 <ComboBox.SelectedItem>
                     <Binding Path="SelectedPlaylist"/>
                 </ComboBox.SelectedItem>
@@ -53,9 +52,9 @@
             <ComboBox Grid.Row="1" Grid.Column="1" Margin="5 0" MinHeight="20"
                       HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch"
                       VerticalContentAlignment="Center" VerticalAlignment="Center">
-                <ComboBox.Items>
+                <ComboBox.ItemsSource>
                     <Binding Path="VideoStreams"/>
-                </ComboBox.Items>
+                </ComboBox.ItemsSource>
                 <ComboBox.SelectedItem>
                     <Binding Path="SelectedVideoStream" />
                 </ComboBox.SelectedItem>
@@ -66,9 +65,9 @@
             <ComboBox Grid.Row="1" Grid.Column="2" Margin="5 0" MinHeight="20"
                       HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch"
                       VerticalContentAlignment="Center" VerticalAlignment="Center">
-                <ComboBox.Items>
+                <ComboBox.ItemsSource>
                     <Binding Path="AngleList"/>
-                </ComboBox.Items>
+                </ComboBox.ItemsSource>
                 <ComboBox.SelectedItem>
                     <Binding Path="SelectedAngle" />
                 </ComboBox.SelectedItem>

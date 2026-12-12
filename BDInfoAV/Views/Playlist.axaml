@@ -12,12 +12,7 @@
         Width="{Binding WindowSize.Width}"
         Height="{Binding WindowSize.Height}"
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
-        UseLayoutRounding="True"
-        ExtendClientAreaChromeHints="PreferSystemChrome">
-        <!--
-        ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaChromeHints="PreferSystemChrome"
-        -->
+        UseLayoutRounding="True">
         <Design.DataContext>
             <viewModels:PlaylistViewModel />
         </Design.DataContext>

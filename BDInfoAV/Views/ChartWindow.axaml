@@ -14,8 +14,7 @@
         Height="{Binding WindowSize.Height}"
         UseLayoutRounding="False"
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
-        ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaChromeHints="PreferSystemChrome">
+        ExtendClientAreaToDecorationsHint="True">
 
     <Design.DataContext>
         <viewModels:ChartWindowViewModel />

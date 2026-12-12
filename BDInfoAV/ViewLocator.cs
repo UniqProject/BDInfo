@@ -1,6 +1,6 @@
 //============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
-// Copyright © 2010 Cinema Squid
+// Copyright Â© 2010 Cinema Squid
 //
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -26,11 +26,11 @@ namespace BDInfo;
 
 public class ViewLocator : IDataTemplate
 {
-    // TODO Avalonia 11 preview 5
-    // for Avalonia 11 preview 5 change to
-    // public Control Build(object data)
-    public IControl Build(object data)
+    public Control Build(object data)
     {
+        if (data is null)
+            return null;
+
         var name = data.GetType().FullName!.Replace("ViewModel", "View");
         var type = Type.GetType(name);
 

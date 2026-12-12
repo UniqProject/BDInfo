@@ -1,6 +1,6 @@
 //============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
-// Copyright © 2010 Cinema Squid
+// Copyright Â© 2010 Cinema Squid
 //
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -20,7 +20,7 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
-using Avalonia.Themes.Fluent;
+using Avalonia.Styling;
 using BDInfo.ViewModels;
 using BDInfo.Views;
 
@@ -37,15 +37,7 @@ public partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            FluentTheme theme = null;
-            foreach (var style in this.Styles)
-            {
-                if (style.GetType() == typeof(FluentTheme))
-                    theme = style as FluentTheme;
-            }
-
-            if (theme != null) 
-                theme.Mode = BDInfoSettings.UseDarkTheme ? FluentThemeMode.Dark : FluentThemeMode.Light;
+            RequestedThemeVariant = BDInfoSettings.UseDarkTheme ? ThemeVariant.Dark : ThemeVariant.Light;
 
             desktop.MainWindow = new MainWindow
             {
