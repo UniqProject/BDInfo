@@ -49,6 +49,9 @@ public abstract class TSCodecTrueHD
             return;
         }
 
+        if (buffer.DataBitStreamRemain() < 184)
+            return;
+
         tag = "HD";
         int ratebits = buffer.ReadBits2(4);
         if (ratebits != 0xF)

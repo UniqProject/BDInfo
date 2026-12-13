@@ -71,7 +71,7 @@ public abstract class TSCodecAC3
         if (stream.IsInitialized) return;
 
         var sync = buffer.ReadBytes(2);
-        if (sync != null && (sync[0] != 0x0B || sync[1] != 0x77))
+        if (sync == null || sync[0] != 0x0B || sync[1] != 0x77)
         {
             return;
         }
@@ -222,7 +222,7 @@ public abstract class TSCodecAC3
 
             var emdfFound = false;
 
-            do
+            while (buffer.DataBitStreamRemain() >= 16)
             {
                 var emdfSync = buffer.ReadBits4(16);
                 if (emdfSync == 0x5838)
@@ -232,7 +232,7 @@ public abstract class TSCodecAC3
                 }
                 buffer.Seek(-2, SeekOrigin.Current);
                 buffer.BSSkipBits(1); // skip 1 bit
-            } while (buffer.Position < buffer.Length);
+            }
 
             if (emdfFound)
             {
@@ -245,7 +245,11 @@ public abstract class TSCodecAC3
 
                 if (emdfVersion > 0)
                 {
-                    buffer.BSSkipBits((int)(buffer.DataBitStreamRemain() - remainAfterEmdf));
+                    var bitsToSkip = buffer.DataBitStreamRemain() - remainAfterEmdf;
+                    if (bitsToSkip > 0)
+                    {
+                        buffer.BSSkipBits((int)Math.Min(bitsToSkip, buffer.DataBitStreamRemain()));
+                    }
                 }
                 else
                 {
@@ -266,27 +270,39 @@ public abstract class TSCodecAC3
                         buffer.BSSkipBits(emdfPayloadSize + 1);
                     }
 
-                    while ((emdfPayloadID = buffer.ReadBits2(5)) != 14 && buffer.Position < buffer.Length)
+                    while (buffer.DataBitStreamRemain() >= 5 &&
+                           (emdfPayloadID = buffer.ReadBits2(5)) != 14)
                     {
                         if (emdfPayloadID == 0x1F)
+                        {
+                            if (buffer.DataBitStreamRemain() < 5)
+                                break;
                             buffer.BSSkipBits(5); //skip 5 bits
+                        }
 
                         EmdfPayloadConfig(buffer);
 
+                        if (buffer.DataBitStreamRemain() < 8)
+                            break;
                         var emdfPayloadSize = buffer.ReadBits2(8) * 8;
-                        buffer.ReadBits4(emdfPayloadSize + 1);
+                        if (buffer.DataBitStreamRemain() < emdfPayloadSize + 1)
+                            break;
+                        buffer.BSSkipBits(emdfPayloadSize + 1);
                     }
 
-                    if (buffer.Position < buffer.Length && emdfPayloadID == 14)
+                    if (emdfPayloadID == 14 && buffer.DataBitStreamRemain() > 0)
                     {
                         EmdfPayloadConfig(buffer);
 
-                        buffer.BSSkipBits(12);
+                        if (buffer.DataBitStreamRemain() >= 18)
+                        {
+                            buffer.BSSkipBits(12);
 
-                        uint jocNumObjectsBits = buffer.ReadBits2(6);
+                            uint jocNumObjectsBits = buffer.ReadBits2(6);
 
-                        if (jocNumObjectsBits > 0)
-                            stream.HasExtensions = true;
+                            if (jocNumObjectsBits > 0)
+                                stream.HasExtensions = true;
+                        }
                     }
                 }
             }

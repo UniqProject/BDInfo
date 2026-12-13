@@ -179,6 +179,7 @@ public abstract class TSCodecDTSHD
             }
         }
 
+        buffer.BSResetBits();
         uint temp2 = 0;
 
         while (buffer.Position < buffer.Length)

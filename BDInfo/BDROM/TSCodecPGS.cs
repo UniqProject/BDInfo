@@ -31,6 +31,9 @@ public abstract class TSCodecPGS
 
     public static void Scan(TSGraphicsStream stream, TSStreamBuffer buffer, ref string tag)
     {
+        if (buffer.DataBitStreamRemainBytes() < 1)
+            return;
+
         var segmentType = buffer.ReadByte(false);
 
         switch (segmentType)
@@ -54,6 +57,9 @@ public abstract class TSCodecPGS
     private static string ReadODS(TSGraphicsStream stream, TSStreamBuffer buffer)
     {
         var tag = string.Empty;
+        if (buffer.DataBitStreamRemainBytes() < 4)
+            return tag;
+
         int segmentSize = buffer.ReadBits2(16, false);
         int objectID = buffer.ReadBits2(16, false); // object ID
 
@@ -75,6 +81,9 @@ public abstract class TSCodecPGS
 
     private static void ReadPCS(TSGraphicsStream stream, TSStreamBuffer buffer)
     {
+        if (buffer.DataBitStreamRemainBytes() < 13)
+            return;
+
         int segmentSize = buffer.ReadBits2(16, false);
         if (!stream.IsInitialized)
         {
@@ -96,6 +105,9 @@ public abstract class TSCodecPGS
 
         for (var i = 0; i < numCompositionObjects; i++)
         {
+            if (buffer.DataBitStreamRemainBytes() < 8)
+                break;
+
             int objectID = buffer.ReadBits2(16, false); // object ID
             buffer.ReadByte(false); // Window ID
             var forced = buffer.ReadByte(false); // Object Cropped Flag

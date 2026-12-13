@@ -71,7 +71,7 @@ public abstract class TSCodecAAC
         if (stream.IsInitialized) return;
 
         int syncWord = buffer.ReadBits2(12);
-        if (syncWord != 0b1111_1111_1111) return;
+        if (syncWord != 0b1111_1111_1111 || buffer.DataBitStreamRemain() < 16) return;
 
         // fixed header
         int audioVersionID = buffer.ReadBits2(1);
