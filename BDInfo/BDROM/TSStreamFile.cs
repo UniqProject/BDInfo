@@ -235,6 +235,7 @@ public class TSStreamFile
             case TSStreamType.HEVC_VIDEO:
                 TSCodecHEVC.Scan(
                     (TSVideoStream)stream, buffer, ref streamState.StreamTag);
+                SyncHevcMetadata();
                 break;
 
             case TSStreamType.VC1_VIDEO:
@@ -756,7 +757,18 @@ public class TSStreamFile
                                 var pmt = parser.PMT[parser.PID];
                                 for (var k = 0; k < offset; k++)
                                 {
-                                    pmt[parser.PMTOffset++] = buffer[i++];
+                                    if (parser.PMTOffset >= pmt.Length && pmt.Length < 16384)
+                                    {
+                                        Array.Resize(ref pmt, pmt.Length * 2);
+                                        parser.PMT[parser.PID] = pmt;
+                                    }
+
+                                    if (parser.PMTOffset < pmt.Length)
+                                    {
+                                        pmt[parser.PMTOffset++] = buffer[i];
+                                    }
+
+                                    i++;
                                     --parser.PMTSectionLength;
                                     --parser.PacketLength;
                                 }
@@ -767,10 +779,11 @@ public class TSStreamFile
                                     parser.PMTTransferState = false;
                                     if (parser.PMTSectionNumber == parser.PMTLastSectionNumber)
                                     {
-                                        //Console.WriteLine("PMT Start: " + parser.PMTTemp);
                                         try
                                         {
-                                            for (var k = 0; k < parser.PMTOffset - 4; k += 5)
+                                            var pmtEnd = (int)parser.PMTOffset - 4;
+                                            var k = 0;
+                                            while (k + 5 <= pmtEnd)
                                             {
                                                 var streamType = pmt[k];
 
@@ -782,47 +795,44 @@ public class TSStreamFile
                                                     (((pmt[k + 3] & 0xF) << 8) +
                                                      pmt[k + 4]);
 
-                                                /*
-                                            if (streamInfoLength == 2)
-                                            {
-                                                // TODO: Cleanup
-                                                //streamInfoLength = 0;
-                                            }
-
-                                            Console.WriteLine(string.Format(
-                                                "Type: {0} PID: {1} Length: {2}",
-                                                streamType, streamPID, streamInfoLength));
-                                             */
+                                                if (k + 5 + streamInfoLength > pmtEnd)
+                                                {
+                                                    break;
+                                                }
 
                                                 if (!Streams.ContainsKey(streamPID))
                                                 {
                                                     var streamDescriptors = new List<TSDescriptor>();
-
-                                                    /*
-                                                 * TODO: Getting bad streamInfoLength
-                                                if (streamInfoLength > 0)
-                                                {
-                                                    for (int d = 0; d < streamInfoLength; d++)
+                                                    var descEnd = k + 5 + streamInfoLength;
+                                                    var d = k + 5;
+                                                    while (d + 2 <= descEnd)
                                                     {
-                                                        byte name = PMT[k + d + 5];
-                                                        byte length = PMT[k + d + 6];
-                                                        TSDescriptor descriptor =
-                                                            new TSDescriptor(name, length);
-                                                        for (int v = 0; v < length; v++)
+                                                        var descName = pmt[d];
+                                                        var descLength = pmt[d + 1];
+                                                        if (d + 2 + descLength > descEnd)
                                                         {
-                                                            descriptor.Value[v] =
-                                                                PMT[k + d + v + 7];
+                                                            break;
                                                         }
+
+                                                        var descriptor = new TSDescriptor(descName, descLength);
+                                                        if (descLength > 0)
+                                                        {
+                                                            Array.Copy(pmt, d + 2, descriptor.Value, 0, descLength);
+                                                        }
+
                                                         streamDescriptors.Add(descriptor);
-                                                        d += (length + 1);
+                                                        d += 2 + descLength;
+                                                    }
+
+                                                    CreateStream(streamPID, streamType, streamDescriptors);
+                                                    if (Streams.TryGetValue(streamPID, out var createdStream) &&
+                                                        createdStream.IsGraphicsStream)
+                                                    {
+                                                        createdStream.IsInitialized = !isFullScan;
                                                     }
                                                 }
-                                                */
-                                                    CreateStream(streamPID, streamType, streamDescriptors);
-                                                    if (Streams[streamPID].IsGraphicsStream)
-                                                        Streams[streamPID].IsInitialized = !isFullScan;
-                                                }
-                                                k += streamInfoLength;
+
+                                                k += 5 + streamInfoLength;
                                             }
                                         }
                                         catch (ThreadInterruptedException)
@@ -903,6 +913,7 @@ public class TSStreamFile
                                             if (parser.PMTSectionNumber == 0)
                                             {
                                                 parser.PMTOffset = 0;
+                                                parser.PMTProgramDescriptors.Clear();
                                             }
                                             break;
                                         case 4:
@@ -921,6 +932,10 @@ public class TSStreamFile
                                             break;
                                         case 0:
                                             parser.PMTProgramInfoLength |= buffer[i];
+                                            if (parser.PMTProgramInfoLength > parser.PMTSectionLength)
+                                            {
+                                                parser.PMTProgramInfoLength = parser.PMTSectionLength;
+                                            }
                                             if (parser.PMTProgramInfoLength == 0)
                                             {
                                                 parser.PMTTransferState = true;
@@ -946,11 +961,16 @@ public class TSStreamFile
                                                 parser.PMTProgramDescriptor = buffer[i];
                                                 break;
                                             case 0:
-                                                parser.PMTProgramDescriptorLength = buffer[i];
+                                                var descLength = (byte)Math.Min(buffer[i], parser.PMTProgramInfoLength);
+                                                parser.PMTProgramDescriptorLength = descLength;
                                                 parser.PMTProgramDescriptors.Add(
                                                     new TSDescriptor(
                                                         parser.PMTProgramDescriptor,
-                                                        parser.PMTProgramDescriptorLength));
+                                                        descLength));
+                                                if (descLength == 0 && parser.PMTProgramInfoLength > 0)
+                                                {
+                                                    parser.PMTProgramDescriptorLengthParse = 2;
+                                                }
                                                 break;
                                         }
                                     }
@@ -973,6 +993,8 @@ public class TSStreamFile
                                     }
                                     if (parser.PMTProgramInfoLength == 0)
                                     {
+                                        parser.PMTProgramDescriptorLength = 0;
+                                        parser.PMTProgramDescriptorLengthParse = 0;
                                         parser.PMTTransferState = true;
                                     }
                                 }
@@ -1247,13 +1269,13 @@ public class TSStreamFile
                                                 stream.IsVideoStream)
                                             {
                                                 UpdateStreamBitrates(stream.PID, streamState.PTS, streamState.PTSDiff);
-                                                if (streamState.DTSTemp < parser.PTSFirst)
+                                                if (streamState.PTS < parser.PTSFirst)
                                                 {
-                                                    parser.PTSFirst = streamState.DTSTemp;
+                                                    parser.PTSFirst = streamState.PTS;
                                                 }
-                                                if (streamState.DTSTemp > parser.PTSLast)
+                                                if (streamState.PTS > parser.PTSLast)
                                                 {
-                                                    parser.PTSLast = streamState.DTSTemp;
+                                                    parser.PTSLast = streamState.PTS;
                                                 }
                                                 Length = (double)(parser.PTSLast - parser.PTSFirst) / 90000;
                                             }
@@ -1450,6 +1472,8 @@ public class TSStreamFile
                 }
                 UpdateStreamBitrates(stream.PID, ptsLast, ptsDiff);
             }
+
+            SyncHevcMetadata();
         }
         catch (ThreadInterruptedException)
         {
@@ -1522,6 +1546,93 @@ public class TSStreamFile
         if (!StreamDiagnostics.ContainsKey(streamPID))
         {
             StreamDiagnostics[streamPID] = new List<TSStreamDiagnostics>();
+        }
+    }
+
+    private void SyncHevcMetadata()
+    {
+        TSVideoStream baseHevc = null;
+        foreach (var stream in Streams.Values)
+        {
+            if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } videoStream &&
+                !TSCodecHEVC.IsDolbyVisionStream(videoStream))
+            {
+                baseHevc = videoStream;
+                break;
+            }
+        }
+
+        if (baseHevc != null)
+        {
+            foreach (var stream in Streams.Values)
+            {
+                if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } videoStream &&
+                    !ReferenceEquals(videoStream, baseHevc) &&
+                    TSCodecHEVC.IsDolbyVisionStream(videoStream))
+                {
+                    TSCodecHEVC.PropagateBaseLayerMetadata(baseHevc, videoStream);
+                }
+            }
+        }
+
+        if (_playlists == null)
+        {
+            return;
+        }
+
+        foreach (var playlist in _playlists)
+        {
+            if (playlist == null)
+            {
+                continue;
+            }
+
+            foreach (var stream in Streams.Values)
+            {
+                if (stream is not TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } clipVideo)
+                {
+                    continue;
+                }
+
+                if (playlist.Streams.TryGetValue(clipVideo.PID, out var playlistStream) &&
+                    playlistStream is TSVideoStream playlistVideo)
+                {
+                    TSCodecHEVC.SyncToPlaylistStream(clipVideo, playlistVideo);
+                }
+
+                foreach (var angleDict in playlist.AngleStreams)
+                {
+                    if (angleDict.TryGetValue(clipVideo.PID, out var angleStream) &&
+                        angleStream is TSVideoStream angleVideo)
+                    {
+                        TSCodecHEVC.SyncToPlaylistStream(clipVideo, angleVideo);
+                    }
+                }
+            }
+
+            TSVideoStream playlistBaseHevc = null;
+            foreach (var videoStream in playlist.VideoStreams)
+            {
+                if (videoStream.StreamType == TSStreamType.HEVC_VIDEO &&
+                    !TSCodecHEVC.IsDolbyVisionStream(videoStream))
+                {
+                    playlistBaseHevc = videoStream;
+                    break;
+                }
+            }
+
+            if (playlistBaseHevc != null)
+            {
+                foreach (var videoStream in playlist.VideoStreams)
+                {
+                    if (videoStream.StreamType == TSStreamType.HEVC_VIDEO &&
+                        !ReferenceEquals(videoStream, playlistBaseHevc) &&
+                        TSCodecHEVC.IsDolbyVisionStream(videoStream))
+                    {
+                        TSCodecHEVC.PropagateBaseLayerMetadata(playlistBaseHevc, videoStream);
+                    }
+                }
+            }
         }
     }
 }

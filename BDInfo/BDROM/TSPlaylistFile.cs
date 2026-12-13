@@ -733,10 +733,17 @@ public class TSPlaylistFile
                 if (stream.IsVideoStream &&
                     clipStream.IsVideoStream)
                 {
-                    ((TSVideoStream)stream).EncodingProfile =
-                        ((TSVideoStream)clipStream).EncodingProfile;
-                    ((TSVideoStream) stream).ExtendedData = 
-                        ((TSVideoStream) clipStream).ExtendedData;
+                    var videoStream = (TSVideoStream)stream;
+                    var clipVideoStream = (TSVideoStream)clipStream;
+                    if (clipVideoStream.StreamType == TSStreamType.HEVC_VIDEO)
+                    {
+                        TSCodecHEVC.SyncToPlaylistStream(clipVideoStream, videoStream);
+                    }
+                    else
+                    {
+                        videoStream.EncodingProfile = clipVideoStream.EncodingProfile;
+                        videoStream.ExtendedData = clipVideoStream.ExtendedData;
+                    }
                 }
                 else if (stream.IsAudioStream &&
                          clipStream.IsAudioStream)
@@ -792,6 +799,30 @@ public class TSPlaylistFile
                     graphicsStream.Width = clipGraphicsStream.Width;
                     graphicsStream.Height = clipGraphicsStream.Height;
                     graphicsStream.CaptionIDs = clipGraphicsStream.CaptionIDs;
+                }
+            }
+        }
+
+        TSVideoStream baseHevcStream = null;
+        foreach (var videoStream in VideoStreams)
+        {
+            if (videoStream.StreamType == TSStreamType.HEVC_VIDEO &&
+                !TSCodecHEVC.IsDolbyVisionStream(videoStream))
+            {
+                baseHevcStream = videoStream;
+                break;
+            }
+        }
+
+        if (baseHevcStream != null)
+        {
+            foreach (var videoStream in VideoStreams)
+            {
+                if (videoStream.StreamType == TSStreamType.HEVC_VIDEO &&
+                    !ReferenceEquals(videoStream, baseHevcStream) &&
+                    TSCodecHEVC.IsDolbyVisionStream(videoStream))
+                {
+                    TSCodecHEVC.PropagateBaseLayerMetadata(baseHevcStream, videoStream);
                 }
             }
         }

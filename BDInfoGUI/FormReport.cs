@@ -350,6 +350,25 @@ public partial class FormReport : Form
                           $"{"Codec",-24}{"Bitrate",-20}{"Description",-16}\r\n" +
                           $"{"---------------",-24}{"-------------",-20}{"-----------",-16}\r\n";
 
+                TSVideoStream primaryVideoStream = null;
+                long totalHevcBitRate = 0;
+                foreach (var videoStream in playlist.VideoStreams)
+                {
+                    if (videoStream.AngleIndex == 0 &&
+                        videoStream.StreamType == TSStreamType.HEVC_VIDEO &&
+                        videoStream.BitRate > 0)
+                    {
+                        totalHevcBitRate += videoStream.BitRate;
+                    }
+
+                    if (primaryVideoStream == null && !TSCodecHEVC.IsDolbyVisionStream(videoStream))
+                    {
+                        primaryVideoStream = videoStream;
+                    }
+                }
+
+                primaryVideoStream ??= playlist.VideoStreams[0];
+
                 foreach (var stream in playlist.SortedStreams)
                 {
                     if (!stream.IsVideoStream) continue;
@@ -367,7 +386,21 @@ public partial class FormReport : Form
                     }
                     streamBitrate += " kbps";
 
-                    report += $"{(stream.IsHidden ? "* " : "") + streamName,-24}{streamBitrate,-20}{stream.Description,-16}\r\n";
+                    if (stream.AngleIndex == 0 &&
+                        !ReferenceEquals(stream, primaryVideoStream) &&
+                        stream.BitRate > 0 &&
+                        totalHevcBitRate > stream.BitRate &&
+                        TSCodecHEVC.IsDolbyVisionStream(stream))
+                    {
+                        var dvPercentage = (double)stream.BitRate / totalHevcBitRate * 100.0;
+                        streamBitrate += FormattableString.Invariant($" ({dvPercentage:F2}%)");
+                    }
+
+                    var bitrateColumn = streamBitrate.Length >= 20
+                        ? streamBitrate + " "
+                        : $"{streamBitrate,-20}";
+
+                    report += $"{(stream.IsHidden ? "* " : "") + streamName,-24}{bitrateColumn}{stream.Description,-16}\r\n";
 
                     summary += $"{(stream.IsHidden ? "* " : "") + "Video:",-16}{streamName} / {streamBitrate} / {stream.Description}\r\n";
                 }
