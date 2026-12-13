@@ -172,6 +172,7 @@
         <FluentTheme />
 
         <StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml" />
+        <StyleInclude Source="avares://AvaloniaEdit/Themes/Fluent/AvaloniaEdit.xaml" />
         <!-- Add the line below to get OxyPlot UI theme applied. -->
         <StyleInclude Source="avares://OxyPlot.Avalonia/Themes/Default.axaml"/>
 

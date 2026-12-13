@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:avaloniaEdit="using:AvaloniaEdit"
         xmlns:chrome="using:Avalonia.Controls.Chrome"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:views="using:BDInfo.Views"
@@ -98,15 +99,23 @@
                 </Button.Command>
             </Button>
 
-            <TextBox Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="5" Margin="5" IsReadOnly="True" 
-                      ScrollViewer.VerticalScrollBarVisibility="Auto" 
-                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                      ScrollViewer.AllowAutoHide="True">
-                <TextBox.FontFamily>DejaVu Sans Mono,Menlo,Ubuntu mono,Consolas</TextBox.FontFamily>
-                <TextBox.Text>
-                    <Binding Path="ReportText" Mode="OneWay" />
-                </TextBox.Text>
-            </TextBox>
+            <avaloniaEdit:TextEditor Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="5"
+                                     Margin="5"
+                                     Padding="6"
+                                     IsReadOnly="True"
+                                     WordWrap="False"
+                                     ShowLineNumbers="False"
+                                     HorizontalScrollBarVisibility="Auto"
+                                     VerticalScrollBarVisibility="Auto"
+                                     BorderBrush="{DynamicResource SystemBaseMediumLowColor}"
+                                     BorderThickness="1"
+                                     FontSize="{DynamicResource ControlContentThemeFontSize}"
+                                     FontFamily="DejaVu Sans Mono,Menlo,Ubuntu mono,Consolas"
+                                     Document="{Binding ReportDocument}">
+                <avaloniaEdit:TextEditor.Options>
+                    <avaloniaEdit:TextEditorOptions AllowScrollBelowDocument="False" />
+                </avaloniaEdit:TextEditor.Options>
+            </avaloniaEdit:TextEditor>
 
             <Panel Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="5"
                    HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
