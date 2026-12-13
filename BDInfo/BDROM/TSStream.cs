@@ -470,6 +470,12 @@ public class TSVideoStream : TSStream
 
     public object ExtendedData;
 
+    internal bool WidthFromBitstream { get; set; }
+    internal bool HeightFromBitstream { get; set; }
+    internal bool IsInterlacedFromBitstream { get; set; }
+    internal bool FrameRateFromBitstream { get; set; }
+    internal bool AspectRatioFromBitstream { get; set; }
+
     private TSVideoFormat _videoFormat;
     public TSVideoFormat VideoFormat
     {
@@ -482,34 +488,50 @@ public class TSVideoStream : TSStream
                 case TSVideoFormat.VIDEOFORMAT_480i:
                     Height = 480;
                     IsInterlaced = true;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
                 case TSVideoFormat.VIDEOFORMAT_480p:
                     Height = 480;
                     IsInterlaced = false;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
                 case TSVideoFormat.VIDEOFORMAT_576i:
                     Height = 576;
                     IsInterlaced = true;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
                 case TSVideoFormat.VIDEOFORMAT_576p:
                     Height = 576;
                     IsInterlaced = false;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
                 case TSVideoFormat.VIDEOFORMAT_720p:
                     Height = 720;
                     IsInterlaced = false;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
                 case TSVideoFormat.VIDEOFORMAT_1080i:
                     Height = 1080;
                     IsInterlaced = true;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
                 case TSVideoFormat.VIDEOFORMAT_1080p:
                     Height = 1080;
                     IsInterlaced = false;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
                 case TSVideoFormat.VIDEOFORMAT_2160p:
                     Height = 2160;
                     IsInterlaced = false;
+                    HeightFromBitstream = false;
+                    IsInterlacedFromBitstream = false;
                     break;
             }
         }
@@ -527,26 +549,32 @@ public class TSVideoStream : TSStream
                 case TSFrameRate.FRAMERATE_23_976:
                     FrameRateEnumerator = 24000;
                     FrameRateDenominator = 1001;
+                    FrameRateFromBitstream = false;
                     break;
                 case TSFrameRate.FRAMERATE_24:
                     FrameRateEnumerator = 24000;
                     FrameRateDenominator = 1000;
+                    FrameRateFromBitstream = false;
                     break;
                 case TSFrameRate.FRAMERATE_25:
                     FrameRateEnumerator = 25000;
                     FrameRateDenominator = 1000;
+                    FrameRateFromBitstream = false;
                     break;
                 case TSFrameRate.FRAMERATE_29_97:
                     FrameRateEnumerator = 30000;
                     FrameRateDenominator = 1001;
+                    FrameRateFromBitstream = false;
                     break;
                 case TSFrameRate.FRAMERATE_50:
                     FrameRateEnumerator = 50000;
                     FrameRateDenominator = 1000;
+                    FrameRateFromBitstream = false;
                     break;
                 case TSFrameRate.FRAMERATE_59_94:
                     FrameRateEnumerator = 60000;
                     FrameRateDenominator = 1001;
+                    FrameRateFromBitstream = false;
                     break;
             }
         }
@@ -628,6 +656,11 @@ public class TSVideoStream : TSStream
         stream.AspectRatio = AspectRatio;
         stream.EncodingProfile = EncodingProfile;
         stream.ExtendedData = ExtendedData;
+        stream.WidthFromBitstream = WidthFromBitstream;
+        stream.HeightFromBitstream = HeightFromBitstream;
+        stream.IsInterlacedFromBitstream = IsInterlacedFromBitstream;
+        stream.FrameRateFromBitstream = FrameRateFromBitstream;
+        stream.AspectRatioFromBitstream = AspectRatioFromBitstream;
 
         return stream;
     }

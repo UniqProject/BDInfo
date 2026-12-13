@@ -247,13 +247,28 @@ public static class TSCodecHEVC
         FEL = 2
     }
 
+    internal readonly record struct AppliedFormatSignature(
+        int Width,
+        int Height,
+        bool IsInterlaced,
+        int FrameRateEnumerator,
+        int FrameRateDenominator,
+        TSAspectRatio AspectRatio,
+        string EncodingProfile,
+        byte ChromaFormatIdc,
+        byte BitDepthLumaMinus8);
+
     internal sealed class ExtendedDataSet
     {
+        private AppliedFormatSignature? _lastConfirmedFormat;
+
         internal VideoParameterSet?[] VideoParamSets { get; } = new VideoParameterSet?[MaxVpsCount];
         internal SeqParameterSet?[] SeqParameterSets { get; } = new SeqParameterSet?[MaxSpsCount];
         internal PicParameterSet?[] PicParameterSets { get; } = new PicParameterSet?[MaxPpsCount];
 
         internal int ActiveSpsId { get; set; } = -1;
+        internal int ActivePpsId { get; set; } = -1;
+        internal int LastParsedPpsId { get; set; } = -1;
         internal int LastBufferingPeriodSpsId { get; set; } = -1;
 
         internal string MasteringDisplayColorPrimaries { get; set; } = string.Empty;
@@ -275,16 +290,55 @@ public static class TSCodecHEVC
 
         internal int PesPacketsScanned { get; set; }
         internal int PicturesSeen { get; set; }
+        internal int FormatChangeCount { get; private set; }
         internal bool FirstAccessUnitCompleted { get; set; }
         internal bool DescriptorsChecked { get; set; }
         internal bool MetadataDirty { get; set; }
 
         internal List<string> ExtendedFormatInfo { get; set; } = [];
 
+        internal bool HasConfirmedActiveSps =>
+            (uint)ActiveSpsId < MaxSpsCount && SeqParameterSets[ActiveSpsId] is not null;
+
+        internal void RecordConfirmedFormat(AppliedFormatSignature format)
+        {
+            if (_lastConfirmedFormat is { } previous)
+            {
+                if (previous != format)
+                {
+                    FormatChangeCount++;
+                    _lastConfirmedFormat = format;
+                }
+            }
+            else
+            {
+                _lastConfirmedFormat = format;
+            }
+        }
+
+        internal void AbsorbFormatHistory(ExtendedDataSet other)
+        {
+            if (other.FormatChangeCount > FormatChangeCount)
+                FormatChangeCount = other.FormatChangeCount;
+        }
+
         internal SeqParameterSet? GetActiveSps()
         {
             if ((uint)ActiveSpsId < MaxSpsCount && SeqParameterSets[ActiveSpsId] is { } active)
                 return active;
+
+            if ((uint)LastBufferingPeriodSpsId < MaxSpsCount &&
+                SeqParameterSets[LastBufferingPeriodSpsId] is { } bpSps)
+            {
+                return bpSps;
+            }
+
+            if ((uint)LastParsedPpsId < MaxPpsCount &&
+                PicParameterSets[LastParsedPpsId] is { } pps &&
+                SeqParameterSets[pps.SpsId] is { } ppsSps)
+            {
+                return ppsSps;
+            }
 
             foreach (var sps in SeqParameterSets)
             {
@@ -361,29 +415,51 @@ public static class TSCodecHEVC
             return;
         }
 
-        if (source.ExtendedData is not ExtendedDataSet srcCtx || srcCtx.GetActiveSps() is null)
+        if (source.ExtendedData is not ExtendedDataSet srcCtx || srcCtx.GetActiveSps() is not { } srcActiveSps)
             return;
 
         if (!string.IsNullOrEmpty(source.EncodingProfile) && target.EncodingProfile != source.EncodingProfile)
             target.EncodingProfile = source.EncodingProfile;
 
-        if (target.Width == 0 && source.Width > 0)
+        if ((target.Width == 0 || target.WidthFromBitstream) && source.Width > 0)
+        {
             target.Width = source.Width;
-        if (target.Height == 0 && source.Height > 0)
+            target.WidthFromBitstream = true;
+        }
+
+        if ((target.Height == 0 || target.HeightFromBitstream) && source.Height > 0)
         {
             target.Height = source.Height;
-            target.IsInterlaced = source.IsInterlaced;
+            target.HeightFromBitstream = true;
         }
 
-        if ((target.FrameRateEnumerator == 0 || target.FrameRateDenominator == 0) &&
-            source.FrameRateEnumerator > 0 && source.FrameRateDenominator > 0)
+        if (target.VideoFormat == TSVideoFormat.Unknown || target.IsInterlacedFromBitstream)
         {
-            target.FrameRateEnumerator = source.FrameRateEnumerator;
-            target.FrameRateDenominator = source.FrameRateDenominator;
+            target.IsInterlaced = source.IsInterlaced;
+            target.IsInterlacedFromBitstream = true;
         }
 
-        if (target.AspectRatio == TSAspectRatio.Unknown && source.AspectRatio != TSAspectRatio.Unknown)
+        if (target.FrameRateEnumerator == 0 || target.FrameRateDenominator == 0 || target.FrameRateFromBitstream)
+        {
+            if (source is { FrameRateEnumerator: > 0, FrameRateDenominator: > 0 })
+            {
+                target.FrameRateEnumerator = source.FrameRateEnumerator;
+                target.FrameRateDenominator = source.FrameRateDenominator;
+                target.FrameRateFromBitstream = true;
+            }
+            else if (target.FrameRateFromBitstream)
+            {
+                target.FrameRateEnumerator = 0;
+                target.FrameRateDenominator = 0;
+                target.FrameRateFromBitstream = false;
+            }
+        }
+
+        if (target.AspectRatio == TSAspectRatio.Unknown || target.AspectRatioFromBitstream)
+        {
             target.AspectRatio = source.AspectRatio;
+            target.AspectRatioFromBitstream = source.AspectRatio != TSAspectRatio.Unknown;
+        }
 
         if (target.ExtendedData is not ExtendedDataSet dstCtx || dstCtx.GetActiveSps() is null)
         {
@@ -395,6 +471,15 @@ public static class TSCodecHEVC
             return;
 
         var changed = false;
+        if (srcCtx.HasConfirmedActiveSps &&
+            (!dstCtx.HasConfirmedActiveSps || dstCtx.GetActiveSps() != srcActiveSps))
+        {
+            dstCtx.SeqParameterSets[srcActiveSps.SpsId] = srcActiveSps;
+            dstCtx.ActiveSpsId = srcActiveSps.SpsId;
+            changed = true;
+        }
+
+        dstCtx.AbsorbFormatHistory(srcCtx);
         if (srcCtx.IsDolbyVision && !dstCtx.IsDolbyVision)
         {
             dstCtx.IsDolbyVision = true;
@@ -738,9 +823,12 @@ public static class TSCodecHEVC
 
         if (IsVclSliceNal(nalType))
         {
-            var sliceTag = ParseSliceSegmentHeader(context, rawPayload, nalType, countPicture: depth == 0);
-            if (depth == 0 && tag is null && sliceTag is not null)
-                tag = sliceTag;
+            if (depth == 0)
+            {
+                var sliceTag = ParseSliceSegmentHeader(context, rawPayload, nalType, countPicture: true);
+                if (tag is null && sliceTag is not null)
+                    tag = sliceTag;
+            }
             return;
         }
 
@@ -750,7 +838,8 @@ public static class TSCodecHEVC
         switch (nalType)
         {
             case HevcNalUnitType.VPS_NUT:
-                TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseVideoParameterSet);
+                if (depth == 0)
+                    TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseVideoParameterSet);
                 break;
 
             case HevcNalUnitType.SPS_NUT:
@@ -1187,16 +1276,17 @@ public static class TSCodecHEVC
         if (!reader.TryReadUe(out var slicePpsId) || slicePpsId >= MaxPpsCount)
             return null;
 
-        if (countPicture && firstSliceSegmentInPicFlag)
-        {
-            context.PicturesSeen++;
-            if (context.PicturesSeen >= 2)
-                context.FirstAccessUnitCompleted = true;
-        }
-
         var pps = context.PicParameterSets[slicePpsId];
         if (pps is null)
         {
+            if (countPicture && firstSliceSegmentInPicFlag &&
+                nalType is >= HevcNalUnitType.BLA_W_LP and <= HevcNalUnitType.RSV_IRAP_VCL23)
+            {
+                context.PicturesSeen++;
+                if (context.PicturesSeen >= 2)
+                    context.FirstAccessUnitCompleted = true;
+            }
+
             // Fallback for IRAP keyframes if PPS has not yet been parsed.
             return firstSliceSegmentInPicFlag &&
                    nalType is >= HevcNalUnitType.BLA_W_LP and <= HevcNalUnitType.RSV_IRAP_VCL23
@@ -1204,19 +1294,36 @@ public static class TSCodecHEVC
                 : null;
         }
 
-        if (context.ActiveSpsId < 0 && context.SeqParameterSets[pps.SpsId] is not null)
+        if (!firstSliceSegmentInPicFlag)
+        {
+            if (context.ActiveSpsId < 0 && context.SeqParameterSets[pps.SpsId] is not null)
+            {
+                context.LastParsedPpsId = (int)slicePpsId;
+                context.MetadataDirty = true;
+            }
+
+            return null;
+        }
+
+        if (!reader.TrySkipBits(pps.NumExtraSliceHeaderBits) ||
+            !reader.TryReadUe(out var sliceType) ||
+            sliceType > 2)
+        {
+            return null;
+        }
+
+        if (countPicture)
+        {
+            context.PicturesSeen++;
+            if (context.PicturesSeen >= 2)
+                context.FirstAccessUnitCompleted = true;
+        }
+
+        context.ActivePpsId = (int)slicePpsId;
+        if (context.SeqParameterSets[pps.SpsId] is not null && context.ActiveSpsId != pps.SpsId)
         {
             context.ActiveSpsId = pps.SpsId;
             context.MetadataDirty = true;
-        }
-
-        if (!firstSliceSegmentInPicFlag)
-            return null;
-
-        if (!reader.TrySkipBits(pps.NumExtraSliceHeaderBits) ||
-            !reader.TryReadUe(out var sliceType))
-        {
-            return null;
         }
 
         // ITU-T H.265 Table 7-7: 0 = B, 1 = P, 2 = I
@@ -1449,8 +1556,6 @@ public static class TSCodecHEVC
         if (context.SeqParameterSets[spsId] != parsedSps)
         {
             context.SeqParameterSets[spsId] = parsedSps;
-            if (context.ActiveSpsId < 0)
-                context.ActiveSpsId = (int)spsId;
             context.MetadataDirty = true;
         }
     }
@@ -1547,9 +1652,9 @@ public static class TSCodecHEVC
             NumExtraSliceHeaderBits: (byte)numExtraSliceHeaderBits,
             DependentSliceSegmentsEnabledFlag: dependentSliceSegmentsEnabledFlag);
 
+        context.LastParsedPpsId = (int)ppsId;
         if (context.ActiveSpsId < 0 && context.SeqParameterSets[spsId] is not null)
         {
-            context.ActiveSpsId = (int)spsId;
             context.MetadataDirty = true;
         }
     }
@@ -1658,7 +1763,6 @@ public static class TSCodecHEVC
         context.LastBufferingPeriodSpsId = (int)bpSpsId;
         if (context.ActiveSpsId < 0 && context.SeqParameterSets[bpSpsId] is not null)
         {
-            context.ActiveSpsId = (int)bpSpsId;
             context.MetadataDirty = true;
         }
     }
@@ -2437,7 +2541,7 @@ public static class TSCodecHEVC
 
         if (!stream.IsInitialized &&
             (isEndOfStream ||
-             context.FirstAccessUnitCompleted ||
+             (context.HasConfirmedActiveSps && context.FirstAccessUnitCompleted) ||
              context.PesPacketsScanned >= MaxInitPesPackets))
         {
             context.FirstAccessUnitCompleted = true;
@@ -2447,37 +2551,79 @@ public static class TSCodecHEVC
 
     private static void ApplyStreamMetadata(TSVideoStream stream, ExtendedDataSet context, SeqParameterSet sps)
     {
-        if (stream.Width == 0 && sps.CroppedWidth <= int.MaxValue)
+        if ((stream.Width == 0 || stream.WidthFromBitstream) && sps.CroppedWidth is > 0 and <= int.MaxValue)
+        {
             stream.Width = (int)sps.CroppedWidth;
+            stream.WidthFromBitstream = true;
+        }
 
-        if (stream.Height == 0 && sps.CroppedHeight <= int.MaxValue)
+        if ((stream.Height == 0 || stream.HeightFromBitstream) && sps.CroppedHeight is > 0 and <= int.MaxValue)
         {
             stream.Height = (int)sps.CroppedHeight;
+            stream.HeightFromBitstream = true;
+        }
+
+        if (stream.VideoFormat == TSVideoFormat.Unknown || stream.IsInterlacedFromBitstream)
+        {
             stream.IsInterlaced = sps.ProfileTierLevel is { InterlacedSourceFlag: true, ProgressiveSourceFlag: false };
+            stream.IsInterlacedFromBitstream = true;
         }
 
-        if ((stream.FrameRateEnumerator == 0 || stream.FrameRateDenominator == 0) &&
-            sps.Vui is { TimingInfoPresentFlag: true, NumUnitsInTick: > 0, TimeScale: > 0 } &&
-            sps.Vui.TimeScale <= int.MaxValue &&
-            sps.Vui.NumUnitsInTick <= int.MaxValue)
+        if (stream.FrameRateEnumerator == 0 || stream.FrameRateDenominator == 0 || stream.FrameRateFromBitstream)
         {
-            stream.FrameRateEnumerator = (int)sps.Vui.TimeScale;
-            stream.FrameRateDenominator = (int)sps.Vui.NumUnitsInTick;
+            if (sps.Vui is { TimingInfoPresentFlag: true, NumUnitsInTick: > 0, TimeScale: > 0 } &&
+                sps.Vui.TimeScale <= int.MaxValue &&
+                sps.Vui.NumUnitsInTick <= int.MaxValue)
+            {
+                stream.FrameRateEnumerator = (int)sps.Vui.TimeScale;
+                stream.FrameRateDenominator = (int)sps.Vui.NumUnitsInTick;
+                stream.FrameRateFromBitstream = true;
+            }
+            else if (stream.FrameRateFromBitstream)
+            {
+                stream.FrameRateEnumerator = 0;
+                stream.FrameRateDenominator = 0;
+                stream.FrameRateFromBitstream = false;
+            }
         }
 
-        if (stream.AspectRatio == TSAspectRatio.Unknown && sps.CroppedWidth > 0 && sps.CroppedHeight > 0)
+        if (stream.AspectRatio == TSAspectRatio.Unknown || stream.AspectRatioFromBitstream)
         {
-            var ratio = (double)sps.CroppedWidth / sps.CroppedHeight;
-            if (Math.Abs(ratio - 16.0 / 9.0) < 0.05)
-                stream.AspectRatio = TSAspectRatio.ASPECT_16_9;
-            else if (Math.Abs(ratio - 4.0 / 3.0) < 0.05)
-                stream.AspectRatio = TSAspectRatio.ASPECT_4_3;
+            var resolvedAspect = TSAspectRatio.Unknown;
+            if (sps.CroppedWidth > 0 && sps.CroppedHeight > 0)
+            {
+                var ratio = (double)sps.CroppedWidth / sps.CroppedHeight;
+                if (Math.Abs(ratio - 16.0 / 9.0) < 0.05)
+                    resolvedAspect = TSAspectRatio.ASPECT_16_9;
+                else if (Math.Abs(ratio - 4.0 / 3.0) < 0.05)
+                    resolvedAspect = TSAspectRatio.ASPECT_4_3;
+            }
+
+            if (resolvedAspect != TSAspectRatio.Unknown || stream.AspectRatioFromBitstream)
+            {
+                stream.AspectRatio = resolvedAspect;
+                stream.AspectRatioFromBitstream = resolvedAspect != TSAspectRatio.Unknown;
+            }
         }
 
         if (sps.ProfileTierLevel.ProfileSpace != 0)
             return;
 
         stream.EncodingProfile = FormatEncodingProfile(sps);
+
+        if (context.HasConfirmedActiveSps)
+        {
+            context.RecordConfirmedFormat(new AppliedFormatSignature(
+                stream.Width,
+                stream.Height,
+                stream.IsInterlaced,
+                stream.FrameRateEnumerator,
+                stream.FrameRateDenominator,
+                stream.AspectRatio,
+                stream.EncodingProfile,
+                sps.ChromaFormatIdc,
+                sps.BitDepthLumaMinus8));
+        }
 
         var extendedDiagnostics = BDInfoLibSettings.ExtendedStreamDiagnostics;
         var formatInfo = new List<string>();
