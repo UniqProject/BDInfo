@@ -10,11 +10,11 @@
         MinWidth="780" MinHeight="600"
         Icon="/Assets/toma4025-rumax-bluray-disc.ico"
         x:Class="BDInfo.Views.ChartWindow"
-        Title="ChartWindow"
+        Title="{Binding WindowTitle}"
         WindowStartupLocation="Manual"
         Width="{Binding WindowSize.Width}"
         Height="{Binding WindowSize.Height}"
-        UseLayoutRounding="False"
+        UseLayoutRounding="True"
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
         ExtendClientAreaToDecorationsHint="True"
         chrome:WindowDrawnDecorations.TitleBarDecorations="Title, MinimizeButton, MaximizeButton, CloseButton">
@@ -23,32 +23,71 @@
         <viewModels:ChartWindowViewModel />
     </Design.DataContext>
 
-    <Panel>
-        <oxyplot:PlotView 
-            Margin="20 35 20 20" 
-            Model="{Binding PlotViewModel}" 
-            HorizontalAlignment="Stretch"  VerticalAlignment="Stretch"
-            BorderBrush="Black" BorderThickness="2">
-            <oxyplot:PlotView.DefaultTrackerTemplate>
-                <ControlTemplate>
-                    <oxyplot:TrackerControl Position="{Binding Position}"
-                                            LineExtents="{Binding PlotModel.PlotArea}"
-                                            Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
-                                            HorizontalLineVisibility="True"
-                                            VerticalLineVisibility="True">
-                        <oxyplot:TrackerControl.Content>
-                            <TextBlock Text="{Binding}" Margin="5" />
-                        </oxyplot:TrackerControl.Content>
-                    </oxyplot:TrackerControl>
-                </ControlTemplate>
-            </oxyplot:PlotView.DefaultTrackerTemplate>
-            <oxyplot:PlotView.ContextMenu>
-                <ContextMenu>
-                    <MenuItem Header="Copy to clipboard" Command="{Binding CopyImageToClipboard}"/>
-                    <MenuItem Header="Save as PNG" Command="{Binding SaveAsPng}"/>
-                    <MenuItem Header="Save as SVG" Command="{Binding SaveAsSvg}"/>
+    <Grid Margin="0 35 0 0" RowDefinitions="*,26">
+        <Border x:Name="PlotBorder"
+                Grid.Row="0"
+                Margin="20 0 20 6"
+                Background="Transparent"
+                BorderBrush="{DynamicResource SystemBaseMediumLowColor}"
+                BorderThickness="1">
+            <Border.ContextMenu>
+                <ContextMenu x:Name="ChartContextMenu"
+                             ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                    <MenuItem Header="Copy" Command="{Binding CopyImageToClipboard}"/>
+                    <MenuItem Header="Save Image As..." Command="{Binding SaveImageAs}"/>
+                    <Separator />
+                    <MenuItem Header="Show Point Values"
+                              ToggleType="CheckBox"
+                              IsChecked="{Binding IsShowPointValues, Mode=TwoWay}"/>
+                    <Separator />
+                    <MenuItem Header="Un-Zoom / Un-Pan"
+                              Command="{Binding UnZoom}"
+                              IsEnabled="{Binding CanUnZoom}"/>
+                    <MenuItem Header="Undo All Zoom/Pan"
+                              Command="{Binding UndoAllZoomPan}"
+                              IsEnabled="{Binding CanUnZoom}"/>
+                    <MenuItem Header="Set Scale to Default"
+                              Command="{Binding SetScaleToDefault}"
+                              IsEnabled="{Binding IsTimeSeriesChart}"/>
                 </ContextMenu>
-            </oxyplot:PlotView.ContextMenu>
-        </oxyplot:PlotView>
-    </Panel>
+            </Border.ContextMenu>
+
+            <oxyplot:PlotView x:Name="PlotViewControl"
+                Background="Transparent"
+                Model="{Binding PlotViewModel}"
+                Controller="{Binding PlotController}"
+                PointerMoved="OnPlotPointerMoved"
+                PointerExited="OnPlotPointerExited"
+                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                BorderThickness="0">
+                <oxyplot:PlotView.DefaultTrackerTemplate>
+                    <ControlTemplate>
+                        <oxyplot:TrackerControl Position="{Binding Position}"
+                                                LineExtents="{Binding PlotModel.PlotArea}"
+                                                Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
+                                                BorderBrush="{DynamicResource SystemBaseMediumColor}"
+                                                BorderThickness="1"
+                                                Foreground="{DynamicResource SystemBaseHighColor}"
+                                                IsHitTestVisible="False"
+                                                HorizontalLineVisibility="True"
+                                                VerticalLineVisibility="True">
+                            <oxyplot:TrackerControl.Content>
+                                <TextBlock Text="{Binding}" Margin="6,4"
+                                           Foreground="{DynamicResource SystemBaseHighColor}" />
+                            </oxyplot:TrackerControl.Content>
+                        </oxyplot:TrackerControl>
+                    </ControlTemplate>
+                </oxyplot:PlotView.DefaultTrackerTemplate>
+            </oxyplot:PlotView>
+        </Border>
+
+        <Border Grid.Row="1"
+                BorderBrush="{DynamicResource SystemBaseLowColor}"
+                BorderThickness="0,1,0,0"
+                Padding="20,0">
+            <TextBlock VerticalAlignment="Center"
+                       FontSize="11"
+                       Text="{Binding StatusText}" />
+        </Border>
+    </Grid>
 </Window>

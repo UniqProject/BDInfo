@@ -19,7 +19,9 @@
 
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Markup.Xaml;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using BDInfo.ViewModels;
 
 namespace BDInfo.Views;
 
@@ -28,6 +30,7 @@ public partial class ChartWindow : Window
     public ChartWindow()
     {
         InitializeComponent();
+        ConfigureContextMenuHandlers();
 
         this.Position = BDInfoSettings.WindowLocation;
     }
@@ -35,7 +38,57 @@ public partial class ChartWindow : Window
     public ChartWindow(Avalonia.PixelPoint location)
     {
         InitializeComponent();
+        ConfigureContextMenuHandlers();
 
         this.Position = new PixelPoint(location.X, location.Y);
+    }
+
+    private void ConfigureContextMenuHandlers()
+    {
+        // Prevent OxyPlot's PlotBase from capturing the pointer on right-click
+        // (which otherwise blocks ContextMenu light-dismiss/input and mutates ContextMenu.IsVisible).
+        PlotViewControl.AddHandler(PointerPressedEvent, OnPlotPointerPressedTunnel, RoutingStrategies.Tunnel);
+        PlotBorder.AddHandler(PointerReleasedEvent, OnPlotBorderPointerReleased, RoutingStrategies.Bubble, handledEventsToo: true);
+    }
+
+    private void OnPlotPointerPressedTunnel(object sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(PlotViewControl).Properties.IsRightButtonPressed)
+            return;
+
+        if (ChartContextMenu.IsOpen)
+        {
+            ChartContextMenu.Close();
+        }
+
+        e.Handled = true;
+    }
+
+    private void OnPlotBorderPointerReleased(object sender, PointerReleasedEventArgs e)
+    {
+        if (e.InitialPressMouseButton != MouseButton.Right)
+            return;
+
+        e.Pointer.Capture(null);
+        ChartContextMenu.IsVisible = true;
+        if (!ChartContextMenu.IsOpen)
+        {
+            ChartContextMenu.Open(PlotBorder);
+        }
+
+        e.Handled = true;
+    }
+
+    private void OnPlotPointerMoved(object sender, PointerEventArgs e)
+    {
+        if (DataContext is not ChartWindowViewModel vm) return;
+        var pos = e.GetPosition(PlotViewControl);
+        vm.UpdateHoverPosition(pos.X, pos.Y);
+    }
+
+    private void OnPlotPointerExited(object sender, PointerEventArgs e)
+    {
+        if (DataContext is ChartWindowViewModel vm)
+            vm.ClearHoverPosition();
     }
 }
