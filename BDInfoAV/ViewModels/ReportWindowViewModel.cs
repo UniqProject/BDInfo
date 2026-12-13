@@ -471,7 +471,7 @@ public class ReportWindowViewModel : ViewModelBase
                         streamName += $" ({stream.AngleIndex})";
                     }
 
-                    var streamBitrate = $"{(int)Math.Round((double)stream.BitRate / 1000):N0}";
+                    var streamBitrate = $"{(int)Math.Round((double)stream.BitRate / 1000):D}";
                     if (stream.AngleIndex > 0)
                     {
                         streamBitrate += $" ({(int)Math.Round((double)stream.ActiveBitRate / 1000):D})";
