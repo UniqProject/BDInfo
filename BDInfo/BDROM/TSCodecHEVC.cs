@@ -43,7 +43,6 @@ public static class TSCodecHEVC
     private const int FastScanChunkBytes = 4096;
     private const int FastTailScanBytes = 2048;
     private const int SliceHeaderMaxBytes = 64;
-    private const int StackUnescapeThreshold = 512;
     private const int MaxInitPesPackets = 64;
     private const int MaxLeaderMetadataFrames = 300;
 
@@ -66,7 +65,6 @@ public static class TSCodecHEVC
     private const ushort ItuTt35ProviderDolby = 0x003B;
     private const uint ItuTt35ProviderOrientedDolbyVision = 0x00000800;
 
-    private static ReadOnlySpan<byte> StartCode3 => [0x00, 0x00, 0x01];
     private static ReadOnlySpan<byte> DoviFormatIdentifier => "DOVI"u8;
 
     private enum HevcNalUnitType : byte
@@ -298,154 +296,37 @@ public static class TSCodecHEVC
         }
     }
 
-    private ref struct RbspBitReader
+    private static bool TrySkipDoviCoef(ref RbspBitReader reader, uint coefDataType, uint coefLog2Denom) =>
+        coefDataType switch
+        {
+            0 => coefLog2Denom <= 32 && reader.TrySkipUe() && reader.TrySkipBits(coefLog2Denom),
+            1 => reader.TrySkipBits(32),
+            _ => false
+        };
+
+    private static bool TryReadDoviUeCoef(
+        ref RbspBitReader reader,
+        uint coefDataType,
+        uint coefLog2Denom,
+        out uint intPart,
+        out uint fracPart)
     {
-        private readonly ReadOnlySpan<byte> _data;
-        private readonly long _totalBits;
-        private long _bitOffset;
+        intPart = 0;
+        fracPart = 0;
 
-        public RbspBitReader(ReadOnlySpan<byte> data)
+        switch (coefDataType)
         {
-            _data = data;
-            _totalBits = (long)data.Length * 8;
-            _bitOffset = 0;
-        }
-
-        public bool TryReadBit(out bool value)
-        {
-            if (_bitOffset >= _totalBits)
-            {
-                value = false;
-                return false;
-            }
-
-            var byteIndex = (int)(_bitOffset >> 3);
-            var bitShift = 7 - (int)(_bitOffset & 7);
-            _bitOffset++;
-            value = ((_data[byteIndex] >> bitShift) & 1) != 0;
-            return true;
-        }
-
-        public bool TryReadBits(int count, out uint value)
-        {
-            if ((uint)count > 32 || _bitOffset + count > _totalBits)
-            {
-                value = 0;
-                return false;
-            }
-
-            var result = 0U;
-            for (var i = 0; i < count; i++)
-            {
-                var byteIndex = (int)(_bitOffset >> 3);
-                var bitShift = 7 - (int)(_bitOffset & 7);
-                _bitOffset++;
-                result = (result << 1) | (uint)((_data[byteIndex] >> bitShift) & 1);
-            }
-
-            value = result;
-            return true;
-        }
-
-        public bool TrySkipBits(long count)
-        {
-            if (count < 0 || _bitOffset + count > _totalBits)
-                return false;
-
-            _bitOffset += count;
-            return true;
-        }
-
-        public bool TryReadUe(out uint value)
-        {
-            var leadingZeroBits = 0;
-            while (true)
-            {
-                if (!TryReadBit(out var bit))
-                {
-                    value = 0;
+            case 0:
+                if (coefLog2Denom > 32 || !reader.TryReadUe(out intPart))
                     return false;
-                }
 
-                if (bit)
-                    break;
+                return coefLog2Denom == 0 || reader.TryReadBits((int)coefLog2Denom, out fracPart);
 
-                leadingZeroBits++;
-                if (leadingZeroBits > 31)
-                {
-                    value = 0;
-                    return false;
-                }
-            }
+            case 1:
+                return reader.TryReadBits(32, out fracPart);
 
-            if (leadingZeroBits == 0)
-            {
-                value = 0;
-                return true;
-            }
-
-            if (!TryReadBits(leadingZeroBits, out var suffix))
-            {
-                value = 0;
+            default:
                 return false;
-            }
-
-            var codeNum = (1UL << leadingZeroBits) - 1UL + suffix;
-            if (codeNum > uint.MaxValue)
-            {
-                value = 0;
-                return false;
-            }
-
-            value = (uint)codeNum;
-            return true;
-        }
-
-        public bool TrySkipUe() => TryReadUe(out _);
-
-        public bool TrySkipUeMulti(int count)
-        {
-            if (count < 0)
-                return false;
-
-            for (var i = 0; i < count; i++)
-            {
-                if (!TryReadUe(out _))
-                    return false;
-            }
-
-            return true;
-        }
-
-        public bool TrySkipDoviCoef(uint coefDataType, uint coefLog2Denom)
-        {
-            return coefDataType switch
-            {
-                0 => coefLog2Denom <= 32 && TrySkipUe() && TrySkipBits(coefLog2Denom),
-                1 => TrySkipBits(32),
-                _ => false
-            };
-        }
-
-        public bool TryReadDoviUeCoef(uint coefDataType, uint coefLog2Denom, out uint intPart, out uint fracPart)
-        {
-            intPart = 0;
-            fracPart = 0;
-
-            switch (coefDataType)
-            {
-                case 0:
-                    if (coefLog2Denom > 32 || !TryReadUe(out intPart))
-                        return false;
-
-                    return coefLog2Denom == 0 || TryReadBits((int)coefLog2Denom, out fracPart);
-
-                case 1:
-                    return TryReadBits(32, out fracPart);
-
-                default:
-                    return false;
-            }
         }
     }
 
@@ -624,7 +505,7 @@ public static class TSCodecHEVC
         var rented = ArrayPool<byte>.Shared.Rent(totalBytes);
         try
         {
-            var bytesRead = ReadExactFromStreamBuffer(buffer, rented.AsSpan(0, totalBytes));
+            var bytesRead = buffer.Read(rented.AsSpan(0, totalBytes));
             if (bytesRead > 4)
             {
                 ScanNalStream(stream, context, rented.AsSpan(0, bytesRead), sliceOnly: false, ref tag);
@@ -652,7 +533,7 @@ public static class TSCodecHEVC
         var prefixRented = ArrayPool<byte>.Shared.Rent(prefixLength);
         try
         {
-            var prefixRead = ReadExactFromStreamBuffer(buffer, prefixRented.AsSpan(0, prefixLength));
+            var prefixRead = buffer.Read(prefixRented.AsSpan(0, prefixLength));
             if (prefixRead <= 4)
                 return;
 
@@ -671,7 +552,7 @@ public static class TSCodecHEVC
                 try
                 {
                     prefixRented.AsSpan(0, prefixRead).CopyTo(fullRented);
-                    var tailRead = ReadExactFromStreamBuffer(buffer, fullRented.AsSpan(prefixRead, remaining));
+                    var tailRead = buffer.Read(fullRented.AsSpan(prefixRead, remaining));
                     ScanFastPrefixForSlice(
                         stream,
                         context,
@@ -728,39 +609,14 @@ public static class TSCodecHEVC
         var tailRented = ArrayPool<byte>.Shared.Rent(tailLength);
         try
         {
-            var read = ReadExactFromStreamBuffer(buffer, tailRented.AsSpan(0, tailLength));
+            var read = buffer.Read(tailRented.AsSpan(0, tailLength));
             if (read <= 5)
                 return;
 
             var tailSpan = tailRented.AsSpan(0, read);
             var searchOffset = 0;
-            while (searchOffset <= tailSpan.Length - 5)
+            while (TSH26XCommon.TryReadNextAnnexBNal(tailSpan, ref searchOffset, minNalBytes: 2, out var nalSpan, out _))
             {
-                var relStart = tailSpan[searchOffset..].IndexOf(StartCode3);
-                if (relStart < 0)
-                    break;
-
-                var nalStart = searchOffset + relStart + 3;
-                if (nalStart + 2 > tailSpan.Length)
-                    break;
-
-                var nextRel = tailSpan[nalStart..].IndexOf(StartCode3);
-                int nalEnd;
-                if (nextRel >= 0)
-                {
-                    var nextCodePos = nalStart + nextRel;
-                    nalEnd = nextCodePos > nalStart && tailSpan[nextCodePos - 1] == 0x00
-                        ? nextCodePos - 1
-                        : nextCodePos;
-                    searchOffset = nextCodePos;
-                }
-                else
-                {
-                    nalEnd = tailSpan.Length;
-                    searchOffset = tailSpan.Length;
-                }
-
-                var nalSpan = tailSpan[nalStart..nalEnd];
                 if (nalSpan.Length < 2 || (nalSpan[0] & 0x80) != 0 || (nalSpan[1] & 0x07) == 0)
                     continue;
 
@@ -789,33 +645,8 @@ public static class TSCodecHEVC
         ref string? tag)
     {
         var searchOffset = 0;
-        while (searchOffset <= data.Length - 5)
+        while (TSH26XCommon.TryReadNextAnnexBNal(data, ref searchOffset, minNalBytes: 2, out var nalSpan, out var hasNextStartCode))
         {
-            var relStart = data[searchOffset..].IndexOf(StartCode3);
-            if (relStart < 0)
-                return tag is null && !isCompleteBuffer;
-
-            var nalStart = searchOffset + relStart + 3;
-            if (nalStart + 2 > data.Length)
-                return tag is null && !isCompleteBuffer;
-
-            var nextRel = data[nalStart..].IndexOf(StartCode3);
-            int nalEnd;
-            if (nextRel >= 0)
-            {
-                var nextCodePos = nalStart + nextRel;
-                nalEnd = nextCodePos > nalStart && data[nextCodePos - 1] == 0x00
-                    ? nextCodePos - 1
-                    : nextCodePos;
-                searchOffset = nextCodePos;
-            }
-            else
-            {
-                nalEnd = data.Length;
-                searchOffset = data.Length;
-            }
-
-            var nalSpan = data[nalStart..nalEnd];
             if (nalSpan.Length < 2 || (nalSpan[0] & 0x80) != 0 || (nalSpan[1] & 0x07) == 0)
                 continue;
 
@@ -825,7 +656,7 @@ public static class TSCodecHEVC
             // or seamless-branched GOP headers) so slice headers never fail lookup during Full Scan.
             if (nalType is HevcNalUnitType.VPS_NUT or HevcNalUnitType.SPS_NUT or HevcNalUnitType.PPS_NUT)
             {
-                if (nextRel < 0 && !isCompleteBuffer)
+                if (!hasNextStartCode && !isCompleteBuffer)
                     return true;
 
                 string? ignoredParamTag = null;
@@ -839,7 +670,7 @@ public static class TSCodecHEVC
                     or HevcNalUnitType.DOLBY_VISION_RPU
                     or HevcNalUnitType.DOLBY_VISION_EL)
             {
-                if (nextRel < 0 && !isCompleteBuffer)
+                if (!hasNextStartCode && !isCompleteBuffer)
                     return true;
 
                 string? ignoredMetaTag = null;
@@ -851,7 +682,7 @@ public static class TSCodecHEVC
                 continue;
 
             // Ensure the slice header is not truncated at the end of the 4 KB fast-path prefix.
-            if (nextRel < 0 && !isCompleteBuffer && nalSpan.Length < SliceHeaderMaxBytes)
+            if (!hasNextStartCode && !isCompleteBuffer && nalSpan.Length < SliceHeaderMaxBytes)
                 return true;
 
             if (tag is null)
@@ -877,33 +708,8 @@ public static class TSCodecHEVC
         ref string? tag)
     {
         var searchOffset = 0;
-        while (searchOffset <= data.Length - 5)
+        while (TSH26XCommon.TryReadNextAnnexBNal(data, ref searchOffset, minNalBytes: 2, out var nalSpan, out _))
         {
-            var relStart = data[searchOffset..].IndexOf(StartCode3);
-            if (relStart < 0)
-                break;
-
-            var nalStart = searchOffset + relStart + 3;
-            if (nalStart + 2 > data.Length)
-                break;
-
-            var nextRel = data[nalStart..].IndexOf(StartCode3);
-            int nalEnd;
-            if (nextRel >= 0)
-            {
-                var nextCodePos = nalStart + nextRel;
-                nalEnd = nextCodePos > nalStart && data[nextCodePos - 1] == 0x00
-                    ? nextCodePos - 1
-                    : nextCodePos;
-                searchOffset = nextCodePos;
-            }
-            else
-            {
-                nalEnd = data.Length;
-                searchOffset = data.Length;
-            }
-
-            var nalSpan = data[nalStart..nalEnd];
             ProcessNalUnit(stream, context, nalSpan, sliceOnly, depth: 0, ref tag);
 
             if (sliceOnly && tag is not null)
@@ -944,17 +750,17 @@ public static class TSCodecHEVC
         switch (nalType)
         {
             case HevcNalUnitType.VPS_NUT:
-                ParseWithRbsp(rawPayload, context, ParseVideoParameterSet);
+                TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseVideoParameterSet);
                 break;
 
             case HevcNalUnitType.SPS_NUT:
                 if (depth == 0)
-                    ParseWithRbsp(rawPayload, context, ParseSeqParameterSet);
+                    TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseSeqParameterSet);
                 break;
 
             case HevcNalUnitType.PPS_NUT:
                 if (depth == 0)
-                    ParseWithRbsp(rawPayload, context, ParsePicParameterSet);
+                    TSH26XCommon.ParseWithRbsp(rawPayload, context, ParsePicParameterSet);
                 break;
 
             case HevcNalUnitType.AUD_NUT:
@@ -965,15 +771,15 @@ public static class TSCodecHEVC
                 break;
 
             case HevcNalUnitType.PREFIX_SEI_NUT:
-                ParseWithRbsp(rawPayload, context, ParseSei);
+                TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseSei);
                 break;
 
             case HevcNalUnitType.SUFFIX_SEI_NUT:
-                ParseWithRbsp(rawPayload, context, ParseSei);
+                TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseSei);
                 break;
 
             case HevcNalUnitType.DOLBY_VISION_RPU:
-                ParseWithRbsp(rawPayload, context, (rbsp, ctx) => ParseDolbyVisionRpu(rbsp, ctx, stream.PID));
+                TSH26XCommon.ParseWithRbsp(rawPayload, context, stream.PID, ParseDolbyVisionRpu);
                 if (context.PicturesSeen >= 1)
                     context.FirstAccessUnitCompleted = true;
                 break;
@@ -987,88 +793,6 @@ public static class TSCodecHEVC
     private static bool IsVclSliceNal(HevcNalUnitType nalType) =>
         nalType is >= HevcNalUnitType.TRAIL_N and <= HevcNalUnitType.RASL_R
             or >= HevcNalUnitType.BLA_W_LP and <= HevcNalUnitType.RSV_IRAP_VCL23;
-
-    private delegate void RbspHandler(ReadOnlySpan<byte> rbsp, ExtendedDataSet context);
-
-    private static void ParseWithRbsp(ReadOnlySpan<byte> rawPayload, ExtendedDataSet context, RbspHandler handler)
-    {
-        if (rawPayload.IsEmpty)
-            return;
-
-        if (rawPayload.Length <= StackUnescapeThreshold)
-        {
-            Span<byte> stackBuffer = stackalloc byte[StackUnescapeThreshold];
-            var length = UnescapeRbsp(rawPayload, stackBuffer);
-            handler(stackBuffer[..length], context);
-            return;
-        }
-
-        var rented = ArrayPool<byte>.Shared.Rent(rawPayload.Length);
-        try
-        {
-            var length = UnescapeRbsp(rawPayload, rented.AsSpan(0, rawPayload.Length));
-            handler(rented.AsSpan(0, length), context);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
-    private static int UnescapeRbsp(ReadOnlySpan<byte> source, Span<byte> destination)
-    {
-        var zeroCount = 0;
-        var written = 0;
-
-        foreach (var current in source)
-        {
-            if (zeroCount >= 2 && current == 0x03)
-            {
-                // H.265 7.4.2.1: emulation_prevention_three_byte (0x03 following 0x00 0x00)
-                zeroCount = 0;
-                continue;
-            }
-
-            destination[written++] = current;
-            zeroCount = current == 0x00 ? zeroCount + 1 : 0;
-        }
-
-        return written;
-    }
-
-    private static int ReadExactFromStreamBuffer(TSStreamBuffer buffer, Span<byte> destination)
-    {
-        if (destination.IsEmpty)
-            return 0;
-
-        var remaining = buffer.Length - buffer.Position;
-        if (remaining <= 0)
-            return 0;
-
-        var toRead = (int)Math.Min(destination.Length, remaining);
-
-        // TSStreamBuffer.ReadBytes(n) returns null when Position + n >= Length (uses >= instead of >).
-        // Account for that boundary cleanly so we never trigger null returns or read past buffer.Length.
-        var bulkCount = buffer.Position + toRead >= buffer.Length ? toRead - 1 : toRead;
-        var written = 0;
-
-        if (bulkCount > 0)
-        {
-            var chunk = buffer.ReadBytes(bulkCount);
-            if (chunk is not null)
-            {
-                chunk.AsSpan(0, bulkCount).CopyTo(destination);
-                written = bulkCount;
-            }
-        }
-
-        while (written < toRead && buffer.Position < buffer.Length)
-        {
-            destination[written++] = buffer.ReadByte();
-        }
-
-        return written;
-    }
 
     private static void InspectStreamDescriptors(TSVideoStream stream, ExtendedDataSet context)
     {
@@ -1361,7 +1085,7 @@ public static class TSCodecHEVC
                         var coefCount = polyOrderMinus1 + 2;
                         for (var j = 0U; j < coefCount; j++)
                         {
-                            if (!reader.TrySkipDoviCoef(coefDataType, coefLog2Denom))
+                            if (!TrySkipDoviCoef(ref reader, coefDataType, coefLog2Denom))
                                 return DolbyVisionElType.NONE;
                         }
 
@@ -1376,7 +1100,7 @@ public static class TSCodecHEVC
                         var coefCount = 1U + (mmrOrderMinus1 + 1U) * 7U;
                         for (var j = 0U; j < coefCount; j++)
                         {
-                            if (!reader.TrySkipDoviCoef(coefDataType, coefLog2Denom))
+                            if (!TrySkipDoviCoef(ref reader, coefDataType, coefLog2Denom))
                                 return DolbyVisionElType.NONE;
                         }
 
@@ -1394,9 +1118,9 @@ public static class TSCodecHEVC
         for (var c = 0; c < 3; c++)
         {
             if (!reader.TryReadBits(elBitDepth, out var nlqOffset) ||
-                !reader.TryReadDoviUeCoef(coefDataType, coefLog2Denom, out var vdrInMaxInt, out var vdrInMaxFrac) ||
-                !reader.TryReadDoviUeCoef(coefDataType, coefLog2Denom, out var dzSlopeInt, out var dzSlopeFrac) ||
-                !reader.TryReadDoviUeCoef(coefDataType, coefLog2Denom, out var dzThreshInt, out var dzThreshFrac))
+                !TryReadDoviUeCoef(ref reader, coefDataType, coefLog2Denom, out var vdrInMaxInt, out var vdrInMaxFrac) ||
+                !TryReadDoviUeCoef(ref reader, coefDataType, coefLog2Denom, out var dzSlopeInt, out var dzSlopeFrac) ||
+                !TryReadDoviUeCoef(ref reader, coefDataType, coefLog2Denom, out var dzThreshInt, out var dzThreshFrac))
             {
                 return DolbyVisionElType.NONE;
             }
@@ -1447,7 +1171,7 @@ public static class TSCodecHEVC
 
         Span<byte> headerRbsp = stackalloc byte[SliceHeaderMaxBytes];
         var sliceSourceLen = Math.Min(rawPayload.Length, SliceHeaderMaxBytes);
-        var rbspLen = UnescapeRbsp(rawPayload[..sliceSourceLen], headerRbsp);
+        var rbspLen = TSH26XCommon.UnescapeRbsp(rawPayload[..sliceSourceLen], headerRbsp);
 
         var reader = new RbspBitReader(headerRbsp[..rbspLen]);
 

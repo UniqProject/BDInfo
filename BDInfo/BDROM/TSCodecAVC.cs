@@ -36,14 +36,10 @@ public static class TSCodecAVC
 
     private const int FastScanChunkBytes = 4096;
     private const int SliceHeaderMaxBytes = 64;
-    private const int StackUnescapeThreshold = 512;
     private const int MaxEncoderInfoLength = 2048;
 
-    private const byte ExtendedSarIdc = 255;
     private const byte UnspecifiedColourValue = 2;
     private const byte UnknownPicStruct = 0xFF;
-
-    private static ReadOnlySpan<byte> StartCode3 => [0x00, 0x00, 0x01];
 
     // x264 user_data_unregistered UUID: dc45e9bd-e6d9-48b7-962c-d820d923eeef
     private static ReadOnlySpan<byte> X264SeiUuid =>
@@ -272,152 +268,6 @@ public static class TSCodecAVC
         }
     }
 
-    private ref struct RbspBitReader
-    {
-        private readonly ReadOnlySpan<byte> _data;
-        private readonly long _totalBits;
-        private readonly long _rbspPayloadBits;
-        private long _bitOffset;
-
-        public RbspBitReader(ReadOnlySpan<byte> data)
-        {
-            _data = data;
-            _totalBits = (long)data.Length * 8;
-            _rbspPayloadBits = ComputeRbspPayloadBits(data);
-            _bitOffset = 0;
-        }
-
-        private static long ComputeRbspPayloadBits(ReadOnlySpan<byte> data)
-        {
-            for (var i = data.Length - 1; i >= 0; i--)
-            {
-                var b = data[i];
-                if (b == 0)
-                    continue;
-
-                var trailingZeros = BitOperations.TrailingZeroCount(b);
-                return i * 8L + (7 - trailingZeros);
-            }
-
-            return 0;
-        }
-
-        public bool HasMoreRbspData() => _bitOffset < _rbspPayloadBits;
-
-        public bool TryReadBit(out bool value)
-        {
-            if (_bitOffset >= _totalBits)
-            {
-                value = false;
-                return false;
-            }
-
-            var byteIndex = (int)(_bitOffset >> 3);
-            var bitShift = 7 - (int)(_bitOffset & 7);
-            _bitOffset++;
-            value = ((_data[byteIndex] >> bitShift) & 1) != 0;
-            return true;
-        }
-
-        public bool TryReadBits(int count, out uint value)
-        {
-            if ((uint)count > 32 || _bitOffset + count > _totalBits)
-            {
-                value = 0;
-                return false;
-            }
-
-            var result = 0U;
-            for (var i = 0; i < count; i++)
-            {
-                var byteIndex = (int)(_bitOffset >> 3);
-                var bitShift = 7 - (int)(_bitOffset & 7);
-                _bitOffset++;
-                result = (result << 1) | (uint)((_data[byteIndex] >> bitShift) & 1);
-            }
-
-            value = result;
-            return true;
-        }
-
-        public bool TrySkipBits(long count)
-        {
-            if (count < 0 || _bitOffset + count > _totalBits)
-                return false;
-
-            _bitOffset += count;
-            return true;
-        }
-
-        public bool TryReadUe(out uint value)
-        {
-            var leadingZeroBits = 0;
-            while (true)
-            {
-                if (!TryReadBit(out var bit))
-                {
-                    value = 0;
-                    return false;
-                }
-
-                if (bit)
-                    break;
-
-                if (++leadingZeroBits <= 31)
-                    continue;
-
-                value = 0;
-                return false;
-            }
-
-            if (leadingZeroBits == 0)
-            {
-                value = 0;
-                return true;
-            }
-
-            if (!TryReadBits(leadingZeroBits, out var suffix))
-            {
-                value = 0;
-                return false;
-            }
-
-            var codeNum = (1UL << leadingZeroBits) - 1UL + suffix;
-            if (codeNum > uint.MaxValue)
-            {
-                value = 0;
-                return false;
-            }
-
-            value = (uint)codeNum;
-            return true;
-        }
-
-        public bool TryReadSe(out int value)
-        {
-            if (!TryReadUe(out var codeNum))
-            {
-                value = 0;
-                return false;
-            }
-
-            var magnitude = (codeNum + 1L) >> 1;
-            var signedValue = (codeNum & 1U) != 0 ? magnitude : -magnitude;
-            if (signedValue is < int.MinValue or > int.MaxValue)
-            {
-                value = 0;
-                return false;
-            }
-
-            value = (int)signedValue;
-            return true;
-        }
-
-        public bool TrySkipUe() => TryReadUe(out _);
-
-        public bool TrySkipSe() => TryReadSe(out _);
-    }
-
     internal static void SyncToPlaylistStream(TSVideoStream? source, TSVideoStream? target)
     {
         if (source is not { StreamType: TSStreamType.AVC_VIDEO } ||
@@ -624,33 +474,8 @@ public static class TSCodecAVC
         var audCount = 0;
 
         var searchOffset = 0;
-        while (searchOffset <= data.Length - 4)
+        while (TSH26XCommon.TryReadNextAnnexBNal(data, ref searchOffset, minNalBytes: 1, out var nalSpan, out var hasNextStartCode))
         {
-            var relStart = data[searchOffset..].IndexOf(StartCode3);
-            if (relStart < 0)
-                break;
-
-            var nalStart = searchOffset + relStart + 3;
-            if (nalStart >= data.Length)
-                break;
-
-            var nextRel = data[nalStart..].IndexOf(StartCode3);
-            int nalEnd;
-            if (nextRel >= 0)
-            {
-                var nextCodePos = nalStart + nextRel;
-                nalEnd = nextCodePos > nalStart && data[nextCodePos - 1] == 0x00
-                    ? nextCodePos - 1
-                    : nextCodePos;
-                searchOffset = nextCodePos;
-            }
-            else
-            {
-                nalEnd = data.Length;
-                searchOffset = data.Length;
-            }
-
-            var nalSpan = data[nalStart..nalEnd];
             if (nalSpan.IsEmpty || (nalSpan[0] & 0x80) != 0)
                 continue;
 
@@ -659,7 +484,7 @@ public static class TSCodecAVC
             // Track mid-stream SPS/PPS updates (multi-PPS encoders or seamless-branched GOPs).
             if (nalType is AvcNalUnitType.SEQ_PARAMETER_SET or AvcNalUnitType.PIC_PARAMETER_SET)
             {
-                if (nextRel < 0 && !isCompleteBuffer)
+                if (!hasNextStartCode && !isCompleteBuffer)
                     return true;
 
                 ProcessNonVclNalUnit(context, nalType, nalSpan[1..]);
@@ -689,7 +514,7 @@ public static class TSCodecAVC
                 continue;
 
             // Ensure the slice header is not truncated at the 4 KB fast-path boundary.
-            if (nextRel < 0 && !isCompleteBuffer && nalSpan.Length < SliceHeaderMaxBytes)
+            if (!hasNextStartCode && !isCompleteBuffer && nalSpan.Length < SliceHeaderMaxBytes)
                 return true;
 
             var sliceTag = ParseSliceHeader(context, nalSpan[1..], nalType, out var isFirstMbInSlice);
@@ -722,33 +547,8 @@ public static class TSCodecAVC
         var audCount = 0;
 
         var searchOffset = 0;
-        while (searchOffset <= data.Length - 4)
+        while (TSH26XCommon.TryReadNextAnnexBNal(data, ref searchOffset, minNalBytes: 1, out var nalSpan, out _))
         {
-            var relStart = data[searchOffset..].IndexOf(StartCode3);
-            if (relStart < 0)
-                break;
-
-            var nalStart = searchOffset + relStart + 3;
-            if (nalStart >= data.Length)
-                break;
-
-            var nextRel = data[nalStart..].IndexOf(StartCode3);
-            int nalEnd;
-            if (nextRel >= 0)
-            {
-                var nextCodePos = nalStart + nextRel;
-                nalEnd = nextCodePos > nalStart && data[nextCodePos - 1] == 0x00
-                    ? nextCodePos - 1
-                    : nextCodePos;
-                searchOffset = nextCodePos;
-            }
-            else
-            {
-                nalEnd = data.Length;
-                searchOffset = data.Length;
-            }
-
-            var nalSpan = data[nalStart..nalEnd];
             if (nalSpan.IsEmpty || (nalSpan[0] & 0x80) != 0)
                 continue;
 
@@ -803,15 +603,15 @@ public static class TSCodecAVC
         switch (nalType)
         {
             case AvcNalUnitType.SEQ_PARAMETER_SET:
-                ParseWithRbsp(rawPayload, context, ParseSeqParameterSet);
+                TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseSeqParameterSet);
                 break;
 
             case AvcNalUnitType.PIC_PARAMETER_SET:
-                ParseWithRbsp(rawPayload, context, ParsePicParameterSet);
+                TSH26XCommon.ParseWithRbsp(rawPayload, context, ParsePicParameterSet);
                 break;
 
             case AvcNalUnitType.SEI:
-                ParseWithRbsp(rawPayload, context, ParseSei);
+                TSH26XCommon.ParseWithRbsp(rawPayload, context, ParseSei);
                 break;
 
             case AvcNalUnitType.PREFIX_NAL_UNIT:
@@ -835,54 +635,6 @@ public static class TSCodecAVC
             _ => null
         };
 
-    private delegate void RbspHandler(ReadOnlySpan<byte> rbsp, ExtendedDataSet context);
-
-    private static void ParseWithRbsp(ReadOnlySpan<byte> rawPayload, ExtendedDataSet context, RbspHandler handler)
-    {
-        if (rawPayload.IsEmpty)
-            return;
-
-        if (rawPayload.Length <= StackUnescapeThreshold)
-        {
-            Span<byte> stackBuffer = stackalloc byte[StackUnescapeThreshold];
-            var length = UnescapeRbsp(rawPayload, stackBuffer);
-            handler(stackBuffer[..length], context);
-            return;
-        }
-
-        var rented = ArrayPool<byte>.Shared.Rent(rawPayload.Length);
-        try
-        {
-            var length = UnescapeRbsp(rawPayload, rented.AsSpan(0, rawPayload.Length));
-            handler(rented.AsSpan(0, length), context);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
-    private static int UnescapeRbsp(ReadOnlySpan<byte> source, Span<byte> destination)
-    {
-        var zeroCount = 0;
-        var written = 0;
-
-        foreach (var current in source)
-        {
-            if (zeroCount >= 2 && current == 0x03)
-            {
-                // ITU-T H.264 7.4.1: emulation_prevention_three_byte (0x03 following 0x00 0x00)
-                zeroCount = 0;
-                continue;
-            }
-
-            destination[written++] = current;
-            zeroCount = current == 0x00 ? zeroCount + 1 : 0;
-        }
-
-        return written;
-    }
-
     // ITU-T H.264 7.3.3: slice_header()
     private static string? ParseSliceHeader(
         ExtendedDataSet context,
@@ -896,7 +648,7 @@ public static class TSCodecAVC
 
         Span<byte> headerRbsp = stackalloc byte[SliceHeaderMaxBytes];
         var sliceSourceLen = Math.Min(rawPayload.Length, SliceHeaderMaxBytes);
-        var rbspLen = UnescapeRbsp(rawPayload[..sliceSourceLen], headerRbsp);
+        var rbspLen = TSH26XCommon.UnescapeRbsp(rawPayload[..sliceSourceLen], headerRbsp);
 
         var reader = new RbspBitReader(headerRbsp[..rbspLen]);
 
@@ -1176,7 +928,7 @@ public static class TSCodecAVC
                 return false;
 
             aspectRatioIdc = (byte)arIdc;
-            if (aspectRatioIdc == ExtendedSarIdc)
+            if (aspectRatioIdc == TSH26XCommon.ExtendedSarIdc)
             {
                 if (!reader.TryReadBits(16, out var sw) ||
                     !reader.TryReadBits(16, out var sh))
@@ -1677,7 +1429,7 @@ public static class TSCodecAVC
         {
             var numerator = (ulong)sps.Vui.TimeScale;
             var denominator = sps.Vui.NumUnitsInTick * 2UL;
-            var gcd = GreatestCommonDivisor(numerator, denominator);
+            var gcd = TSH26XCommon.GreatestCommonDivisor(numerator, denominator);
             if (gcd > 1)
             {
                 numerator /= gcd;
@@ -1693,7 +1445,11 @@ public static class TSCodecAVC
 
         if (stream.AspectRatio == TSAspectRatio.Unknown && sps is { CroppedWidth: > 0, CroppedHeight: > 0 })
         {
-            var (sarW, sarH) = ResolveSampleAspectRatio(sps.Vui);
+            var (sarW, sarH) = TSH26XCommon.ResolveSampleAspectRatio(
+                sps.Vui.AspectRatioInfoPresentFlag,
+                sps.Vui.AspectRatioIdc,
+                sps.Vui.SarWidth,
+                sps.Vui.SarHeight);
             var dar = (double)sps.CroppedWidth * sarW / ((double)sps.CroppedHeight * sarH);
             if (Math.Abs(dar - 16.0 / 9.0) < 0.06)
                 stream.AspectRatio = TSAspectRatio.ASPECT_16_9;
@@ -1748,46 +1504,5 @@ public static class TSCodecAVC
             : string.Create(CultureInfo.InvariantCulture, $"{levelIdc / 10}.{levelIdc % 10}");
 
         return $"{profile} {level}";
-    }
-
-    // ITU-T H.264 Table E-1: Meaning of sample aspect ratio indicator (aspect_ratio_idc)
-    private static (uint SarWidth, uint SarHeight) ResolveSampleAspectRatio(VuiParameters vui)
-    {
-        if (!vui.AspectRatioInfoPresentFlag)
-            return (1U, 1U);
-
-        return vui.AspectRatioIdc switch
-        {
-            1 => (1U, 1U),
-            2 => (12U, 11U),
-            3 => (10U, 11U),
-            4 => (16U, 11U),
-            5 => (40U, 33U),
-            6 => (24U, 11U),
-            7 => (20U, 11U),
-            8 => (32U, 11U),
-            9 => (80U, 33U),
-            10 => (18U, 11U),
-            11 => (15U, 11U),
-            12 => (64U, 33U),
-            13 => (160U, 99U),
-            14 => (4U, 3U),
-            15 => (3U, 2U),
-            16 => (2U, 1U),
-            ExtendedSarIdc when vui is { SarWidth: > 0, SarHeight: > 0 } => (vui.SarWidth, vui.SarHeight),
-            _ => (1U, 1U)
-        };
-    }
-
-    private static ulong GreatestCommonDivisor(ulong a, ulong b)
-    {
-        while (b != 0)
-        {
-            var remainder = a % b;
-            a = b;
-            b = remainder;
-        }
-
-        return a;
     }
 }
