@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:chrome="using:Avalonia.Controls.Chrome"
         xmlns:views="using:BDInfo.Views"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -18,7 +19,8 @@
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
         UseLayoutRounding="True"
         DragDrop.AllowDrop="True"
-        ExtendClientAreaToDecorationsHint="True">
+        ExtendClientAreaToDecorationsHint="True"
+        chrome:WindowDrawnDecorations.TitleBarDecorations="Title, MinimizeButton, MaximizeButton, CloseButton">
 
     <Design.DataContext>
         <viewModels:MainWindowViewModel />
@@ -26,7 +28,7 @@
 
 
     <Panel>
-        <Grid Margin="20 10" ColumnDefinitions="5*,5*,10*,10*,10*,5*,10*,10*,10*,10*">
+        <Grid Margin="20 35 20 10" ColumnDefinitions="5*,5*,10*,10*,10*,5*,10*,10*,10*,10*">
             <Grid.RowDefinitions>
                 <RowDefinition Height="20" />
                 <RowDefinition Height="30" />
@@ -44,29 +46,6 @@
 
             <Label Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="5" VerticalContentAlignment="Center">
                 <Label.Content>Select the source BD-ROM:</Label.Content>
-            </Label>
-
-            <Image Grid.Row="0" Grid.Column="6" HorizontalAlignment="Right" 
-                   Source="/Assets/toma4025-rumax-bluray-disc.ico">
-                <Image.IsVisible>
-                    <Binding Path="IsExtendedIntoWindowDecorations">
-                        <Binding.RelativeSource>
-                            <RelativeSource AncestorType="{x:Type Window}" Mode="FindAncestor" />
-                        </Binding.RelativeSource>
-                    </Binding>
-                </Image.IsVisible>
-            </Image>
-
-            <Label Grid.Row="0" Grid.Column="7" 
-                   VerticalContentAlignment="Center" HorizontalContentAlignment="Left"
-                   Content="{Binding WindowTitle}">
-                <Label.IsVisible>
-                    <Binding Path="IsExtendedIntoWindowDecorations">
-                        <Binding.RelativeSource>
-                            <RelativeSource AncestorType="{x:Type Window}" Mode="FindAncestor" />
-                        </Binding.RelativeSource>
-                    </Binding>
-                </Label.IsVisible>
             </Label>
 
             <TextBox Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="7" Margin="3"

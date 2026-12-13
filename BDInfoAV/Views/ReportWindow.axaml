@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:chrome="using:Avalonia.Controls.Chrome"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:views="using:BDInfo.Views"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -14,13 +15,14 @@
         Height="{Binding WindowSize.Height}"
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
         UseLayoutRounding="True"
-        ExtendClientAreaToDecorationsHint="True">
+        ExtendClientAreaToDecorationsHint="True"
+        chrome:WindowDrawnDecorations.TitleBarDecorations="Title, MinimizeButton, MaximizeButton, CloseButton">
     <Design.DataContext>
         <viewModels:ReportWindowViewModel />
     </Design.DataContext>
 
     <Panel>
-        <Grid Margin="20 10" ColumnDefinitions="12*,12*,8*,21*,15*">
+        <Grid Margin="20 35 20 10" ColumnDefinitions="12*,12*,8*,21*,15*">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" MinHeight="20" />
                 <RowDefinition Height="5*" MinHeight="20"/>

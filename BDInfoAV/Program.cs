@@ -52,6 +52,12 @@ internal class Program
         BDInfoLibSettings.Load();
         return AppBuilder.Configure<App>()
             .UsePlatformDetect()
+#pragma warning disable AVALONIA_X11_CSD
+            .With(new X11PlatformOptions
+            {
+                EnableDrawnDecorations = true
+            })
+#pragma warning restore AVALONIA_X11_CSD
             .LogToTrace()
             .UseReactiveUI(_ => { });
     }
