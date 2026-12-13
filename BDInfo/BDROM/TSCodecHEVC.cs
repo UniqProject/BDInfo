@@ -454,8 +454,8 @@ public static class TSCodecHEVC
 
     internal static void PropagateBaseLayerMetadata(TSVideoStream? baseStream, TSVideoStream? enhancementStream)
     {
-        if (baseStream?.ExtendedData is not ExtendedDataSet baseCtx ||
-            enhancementStream?.ExtendedData is not ExtendedDataSet elCtx ||
+        if (baseStream is not { StreamType: TSStreamType.HEVC_VIDEO, ExtendedData: ExtendedDataSet baseCtx } ||
+            enhancementStream is not { StreamType: TSStreamType.HEVC_VIDEO, ExtendedData: ExtendedDataSet elCtx } ||
             !elCtx.IsDolbyVision)
         {
             return;
@@ -473,8 +473,12 @@ public static class TSCodecHEVC
 
     internal static void SyncToPlaylistStream(TSVideoStream? source, TSVideoStream? target)
     {
-        if (source is null || target is null || ReferenceEquals(source, target))
+        if (source is not { StreamType: TSStreamType.HEVC_VIDEO } ||
+            target is not { StreamType: TSStreamType.HEVC_VIDEO } ||
+            ReferenceEquals(source, target))
+        {
             return;
+        }
 
         if (source.ExtendedData is not ExtendedDataSet srcCtx || srcCtx.GetActiveSps() is null)
             return;
@@ -574,8 +578,18 @@ public static class TSCodecHEVC
         }
     }
 
-    public static void Scan(TSVideoStream? stream, TSStreamBuffer? buffer, ref string? tag)
+    public static void Scan(TSVideoStream? stream, TSStreamBuffer? buffer, ref string? tag) =>
+        Scan(stream, buffer, ref tag, isFullScan: false, isEndOfStream: false);
+
+    public static void Scan(
+        TSVideoStream? stream,
+        TSStreamBuffer? buffer,
+        ref string? tag,
+        bool isFullScan,
+        bool isEndOfStream = false)
     {
+        _ = isFullScan;
+
         if (stream is null || buffer is null)
             return;
 
@@ -594,7 +608,7 @@ public static class TSCodecHEVC
         var availableLong = buffer.Length - buffer.Position;
         if (availableLong is <= 4 or > int.MaxValue)
         {
-            FinalizeScanState(stream, context);
+            FinalizeScanState(stream, context, isEndOfStream);
             return;
         }
 
@@ -621,7 +635,7 @@ public static class TSCodecHEVC
             ArrayPool<byte>.Shared.Return(rented);
         }
 
-        FinalizeScanState(stream, context);
+        FinalizeScanState(stream, context, isEndOfStream);
     }
 
     private static void ScanSliceTagFast(
@@ -2680,7 +2694,10 @@ public static class TSCodecHEVC
         return true;
     }
 
-    private static void FinalizeScanState(TSVideoStream stream, ExtendedDataSet context)
+    private static void FinalizeScanState(
+        TSVideoStream stream,
+        ExtendedDataSet context,
+        bool isEndOfStream = false)
     {
         stream.IsVBR = true;
 
@@ -2695,7 +2712,8 @@ public static class TSCodecHEVC
         }
 
         if (!stream.IsInitialized &&
-            (context.FirstAccessUnitCompleted ||
+            (isEndOfStream ||
+             context.FirstAccessUnitCompleted ||
              context.PesPacketsScanned >= MaxInitPesPackets))
         {
             context.FirstAccessUnitCompleted = true;

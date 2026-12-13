@@ -420,8 +420,12 @@ public static class TSCodecAVC
 
     internal static void SyncToPlaylistStream(TSVideoStream? source, TSVideoStream? target)
     {
-        if (source is null || target is null || ReferenceEquals(source, target))
+        if (source is not { StreamType: TSStreamType.AVC_VIDEO } ||
+            target is not { StreamType: TSStreamType.AVC_VIDEO } ||
+            ReferenceEquals(source, target))
+        {
             return;
+        }
 
         if (source.ExtendedData is not ExtendedDataSet srcCtx || srcCtx.GetActiveSps() is null)
             return;
@@ -502,8 +506,19 @@ public static class TSCodecAVC
         }
     }
 
-    public static void Scan(TSVideoStream? stream, TSStreamBuffer? buffer, ref string? tag)
+    public static void Scan(TSVideoStream? stream, TSStreamBuffer? buffer, ref string? tag) =>
+        Scan(stream, buffer, ref tag, isFullScan: false, isEndOfStream: false);
+
+    public static void Scan(
+        TSVideoStream? stream,
+        TSStreamBuffer? buffer,
+        ref string? tag,
+        bool isFullScan,
+        bool isEndOfStream = false)
     {
+        _ = isFullScan;
+        _ = isEndOfStream;
+
         if (stream is null || buffer is null)
             return;
 

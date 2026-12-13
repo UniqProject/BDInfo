@@ -258,7 +258,9 @@ public abstract class TSStream
                 case TSStreamType.MPEG2_AUDIO:
                 case TSStreamType.MPEG2_AAC_AUDIO:
                 case TSStreamType.MPEG4_AAC_AUDIO:
-                    return (string)((TSAudioStream)this).ExtendedData;
+                    return this is TSAudioStream { ExtendedData: string audioCodecName }
+                        ? audioCodecName
+                        : null;
                 case TSStreamType.LPCM_AUDIO:
                     return "LPCM Audio";
                 case TSStreamType.AC3_AUDIO:
@@ -597,9 +599,9 @@ public class TSVideoStream : TSStream
             {
                 description += EncodingProfile + " / ";
             }
-            if (StreamType == TSStreamType.HEVC_VIDEO && ExtendedData != null)
+            if (StreamType == TSStreamType.HEVC_VIDEO &&
+                ExtendedData is TSCodecHEVC.ExtendedDataSet { ExtendedFormatInfo.Count: > 0 } extendedData)
             {
-                var extendedData = (TSCodecHEVC.ExtendedDataSet)ExtendedData;
                 var extendedInfo = string.Join(" / ", extendedData.ExtendedFormatInfo);
                 description += extendedInfo;
             }
