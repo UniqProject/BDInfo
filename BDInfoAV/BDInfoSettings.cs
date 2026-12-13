@@ -36,11 +36,34 @@ public class SizeConverter : JsonConverter<Avalonia.Size>
     }
 }
 
+public enum AppTheme
+{
+    Light,
+    Dark,
+    System
+}
+
 [JsonObject(MemberSerialization.OptIn)]
 internal class BDInfoSettingsBase
 {
+    private AppTheme? _theme;
+    private bool? _legacyUseDarkTheme;
+
     [JsonProperty]
-    internal bool UseDarkTheme { get; set; } = false;
+    [JsonConverter(typeof(Newtonsoft.Json.Converters.StringEnumConverter))]
+    internal AppTheme Theme
+    {
+        get => _theme ?? (_legacyUseDarkTheme.HasValue
+            ? (_legacyUseDarkTheme.Value ? AppTheme.Dark : AppTheme.Light)
+            : AppTheme.System);
+        set => _theme = value;
+    }
+
+    [JsonProperty("UseDarkTheme")]
+    private bool LegacyUseDarkTheme
+    {
+        set => _legacyUseDarkTheme = value;
+    }
     [JsonProperty]
     internal bool SizeFormatHR { get; set; } = true;
     [JsonProperty]
@@ -163,11 +186,11 @@ public static class BDInfoSettings
         Load(true);
     }
 
-    public static bool UseDarkTheme
+    public static AppTheme Theme
     {
-        get => _settings.UseDarkTheme;
+        get => _settings.Theme;
 
-        set => _settings.UseDarkTheme = value;
+        set => _settings.Theme = value;
     }
 
     public static bool SizeFormatHR

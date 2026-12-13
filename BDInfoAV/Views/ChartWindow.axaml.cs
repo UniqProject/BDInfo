@@ -45,6 +45,14 @@ public partial class ChartWindow : Window
 
     private void ConfigureContextMenuHandlers()
     {
+        ActualThemeVariantChanged += (_, _) =>
+        {
+            if (DataContext is ChartWindowViewModel vm)
+            {
+                vm.RefreshTheme();
+            }
+        };
+
         // Prevent OxyPlot's PlotBase from capturing the pointer on right-click
         // (which otherwise blocks ContextMenu light-dismiss/input and mutates ContextMenu.IsVisible).
         PlotViewControl.AddHandler(PointerPressedEvent, OnPlotPointerPressedTunnel, RoutingStrategies.Tunnel);

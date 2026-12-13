@@ -3,7 +3,7 @@
              xmlns:converters="clr-namespace:BDInfo.Converters"
              xmlns:bdInfo="clr-namespace:BDInfo"
              x:Class="BDInfo.App"
-             RequestedThemeVariant="Dark">
+             RequestedThemeVariant="Default">
     <Application.Resources>
         <converters:TimeSpanConverter x:Key="TimeSpanConverter"/>
         <converters:FileSizeConverter x:Key="FileSizeConverter"/>

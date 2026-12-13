@@ -159,12 +159,20 @@ public class ChartWindowViewModel : ViewModelBase
         }
     }
 
+    public void RefreshTheme()
+    {
+        if (PlotViewModel == null) return;
+
+        ApplyTheme(PlotViewModel, IsDarkThemeActive(), forExport: false);
+        PlotViewModel.InvalidatePlot(false);
+    }
+
     private static bool IsDarkThemeActive()
     {
         if (Application.Current?.ActualThemeVariant is { } variant)
             return variant == ThemeVariant.Dark;
 
-        return BDInfoSettings.UseDarkTheme;
+        return BDInfoSettings.Theme == AppTheme.Dark;
     }
 
     private PlotController CreateConfiguredController()

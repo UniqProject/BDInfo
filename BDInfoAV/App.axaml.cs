@@ -33,11 +33,34 @@ public partial class App : Application
         AvaloniaXamlLoader.Load(this);
     }
 
+    public static void ApplyTheme(AppTheme appTheme)
+    {
+        var variant = appTheme switch
+        {
+            AppTheme.Light => ThemeVariant.Light,
+            AppTheme.Dark => ThemeVariant.Dark,
+            _ => ThemeVariant.Default
+        };
+
+        if (Current != null)
+        {
+            Current.RequestedThemeVariant = variant;
+        }
+
+        if (Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            foreach (var window in desktop.Windows)
+            {
+                window.RequestedThemeVariant = variant;
+            }
+        }
+    }
+
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            RequestedThemeVariant = BDInfoSettings.UseDarkTheme ? ThemeVariant.Dark : ThemeVariant.Light;
+            ApplyTheme(BDInfoSettings.Theme);
 
             desktop.MainWindow = new MainWindow
             {

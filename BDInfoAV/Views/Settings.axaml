@@ -7,9 +7,9 @@
              x:Class="BDInfo.Views.Settings"
              Background="{DynamicResource SystemControlBackgroundAltHighBrush}">
 
-    <UserControl.DataContext>
+    <Design.DataContext>
         <viewModels:MainWindowViewModel/>
-    </UserControl.DataContext>
+    </Design.DataContext>
 
     <StackPanel HorizontalAlignment="Stretch" Margin="20" Spacing="4">
         
@@ -52,8 +52,12 @@
                   IsChecked="{Binding EnableSSIF}"/>
         <CheckBox IsThreeState="False" Content="Display chapter count in playlist view"
                   IsChecked="{Binding DisplayChapterCount}"/>
-        <CheckBox IsThreeState="False" Content="Use dark Theme (requires application restart)"
-                  IsChecked="{Binding UseDarkTheme}"/>
+        <StackPanel Orientation="Horizontal">
+            <TextBlock VerticalAlignment="Center" Text="Theme:" />
+            <ComboBox VerticalAlignment="Center" MinHeight="24" Padding="8 3" MinWidth="120" Margin="8 0"
+                      ItemsSource="{Binding AvailableThemes}"
+                      SelectedItem="{Binding SelectedTheme}" />
+        </StackPanel>
         <ToggleButton IsThreeState="False" Content="Close"
                       VerticalAlignment="Center" HorizontalAlignment="Center"
                       VerticalContentAlignment="Center" HorizontalContentAlignment="Center"

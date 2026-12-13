@@ -111,12 +111,21 @@ public class MainWindowViewModel : ViewModelBase
         }
     }
 
-    public bool UseDarkTheme
+    public IReadOnlyList<AppTheme> AvailableThemes { get; } =
+    [
+        AppTheme.Light,
+        AppTheme.Dark,
+        AppTheme.System
+    ];
+
+    public AppTheme SelectedTheme
     {
-        get => BDInfoSettings.UseDarkTheme;
+        get => BDInfoSettings.Theme;
         set
         {
-            BDInfoSettings.UseDarkTheme = value;
+            if (BDInfoSettings.Theme == value) return;
+            BDInfoSettings.Theme = value;
+            App.ApplyTheme(value);
             this.RaisePropertyChanged();
         }
     }
@@ -329,7 +338,17 @@ public class MainWindowViewModel : ViewModelBase
     public bool ShowConfig
     {
         get => _showConfig;
-        set => this.RaiseAndSetIfChanged(ref _showConfig, value);
+        set
+        {
+            if (_showConfig == value) return;
+            this.RaiseAndSetIfChanged(ref _showConfig, value);
+            if (!value)
+            {
+                App.ApplyTheme(BDInfoSettings.Theme);
+                BDInfoSettings.Save();
+                BDInfoLibSettings.Save();
+            }
+        }
     }
 
     public MainWindowViewModel()
