@@ -90,12 +90,29 @@ public class TSStreamBuffer
         return value;
     }
 
+    internal int Read(Span<byte> destination)
+    {
+        if (destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        var remaining = _bufferLength - _stream.Position;
+        if (remaining <= 0)
+        {
+            return 0;
+        }
+
+        var toRead = (int)Math.Min(destination.Length, remaining);
+        return _stream.Read(destination[..toRead]);
+    }
+
     public byte ReadByte(bool skipH26XEmulationByte)
     {
         var tempByte = (byte)_stream.ReadByte();
         var tempPosition = _stream.Position;
 
-        if (!skipH26XEmulationByte || tempByte != 0x03) return tempByte;
+        if (!skipH26XEmulationByte || tempByte != 0x03 || tempPosition < 3) return tempByte;
 
         _stream.Seek(-3, SeekOrigin.Current);
         if (_stream.ReadByte() == 0x00 && _stream.ReadByte() == 0x00)

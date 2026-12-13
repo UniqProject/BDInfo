@@ -1,4 +1,4 @@
-﻿//============================================================================
+//============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
 // Copyright © 2010 Cinema Squid
 //
@@ -17,107 +17,1762 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 //=============================================================================
 
-// ReSharper disable NotAccessedVariable
-// ReSharper disable RedundantAssignment
+#nullable enable
+
+using System.Buffers;
+using System.Globalization;
+using System.Numerics;
+using System.Text;
 
 namespace BDInfoLib.BDROM;
 
-public abstract class TSCodecAVC
+public static class TSCodecAVC
 {
-    public static void Scan(TSVideoStream stream, TSStreamBuffer buffer, ref string tag)
+    private const int MaxSpsCount = 32;
+    private const int MaxPpsCount = 256;
+    private const int MaxCpbCountMinus1 = 31;
+    private const int MaxRefFramesInPocCycle = 255;
+    private const int MaxSliceGroupsMinus1 = 7;
+
+    private const int FastScanChunkBytes = 4096;
+    private const int SliceHeaderMaxBytes = 64;
+    private const int StackUnescapeThreshold = 512;
+    private const int MaxEncoderInfoLength = 2048;
+
+    private const byte ExtendedSarIdc = 255;
+    private const byte UnspecifiedColourValue = 2;
+    private const byte UnknownPicStruct = 0xFF;
+
+    private static ReadOnlySpan<byte> StartCode3 => [0x00, 0x00, 0x01];
+
+    // x264 user_data_unregistered UUID: dc45e9bd-e6d9-48b7-962c-d820d923eeef
+    private static ReadOnlySpan<byte> X264SeiUuid =>
+    [
+        0xDC, 0x45, 0xE9, 0xBD, 0xE6, 0xD9, 0x48, 0xB7,
+        0x96, 0x2C, 0xD8, 0x20, 0xD9, 0x23, 0xEE, 0xEF
+    ];
+
+    private enum AvcNalUnitType : byte
     {
-        uint parse = 0;
-        byte accessUnitDelimiterParse = 0;
-        byte sequenceParameterSetParse = 0;
-        string profile = null;
-        byte constraintSet0Flag = 0;
-        byte constraintSet1Flag = 0;
-        byte constraintSet2Flag = 0;
-        byte constraintSet3Flag = 0;
+        CODED_SLICE_NON_IDR = 1,
+        CODED_SLICE_DATA_PARTITION_A = 2,
+        CODED_SLICE_IDR = 5,
+        SEI = 6,
+        SEQ_PARAMETER_SET = 7,
+        PIC_PARAMETER_SET = 8,
+        ACCESS_UNIT_DELIMITER = 9,
+        PREFIX_NAL_UNIT = 14
+    }
 
-        for (var i = 0; i < buffer.Length; i++)
+    private enum AvcSeiPayloadType : uint
+    {
+        BUFFERING_PERIOD = 0,
+        PIC_TIMING = 1,
+        USER_DATA_UNREGISTERED = 5,
+        RECOVERY_POINT = 6,
+        FRAME_PACKING_ARRANGEMENT = 45
+    }
+
+    internal readonly record struct ConstraintFlags(
+        bool Set0,
+        bool Set1,
+        bool Set2,
+        bool Set3,
+        bool Set4,
+        bool Set5)
+    {
+        internal static ConstraintFlags FromByte(byte value) => new(
+            Set0: (value & 0x80) != 0,
+            Set1: (value & 0x40) != 0,
+            Set2: (value & 0x20) != 0,
+            Set3: (value & 0x10) != 0,
+            Set4: (value & 0x08) != 0,
+            Set5: (value & 0x04) != 0);
+    }
+
+    internal readonly record struct HrdSchedSelEntry(
+        ulong BitRateValue,
+        ulong CpbSizeValue,
+        bool CbrFlag);
+
+    internal sealed record HrdParameters(
+        IReadOnlyList<HrdSchedSelEntry> SchedSel,
+        byte InitialCpbRemovalDelayLengthMinus1,
+        byte CpbRemovalDelayLengthMinus1,
+        byte DpbOutputDelayLengthMinus1,
+        byte TimeOffsetLength);
+
+    internal sealed record VuiParameters(
+        HrdParameters? NalHrd,
+        HrdParameters? VclHrd,
+        uint NumUnitsInTick,
+        uint TimeScale,
+        ushort SarWidth,
+        ushort SarHeight,
+        byte AspectRatioIdc,
+        byte VideoFormat,
+        byte VideoFullRangeFlag,
+        byte ColourPrimaries,
+        byte TransferCharacteristics,
+        byte MatrixCoefficients,
+        uint MaxNumReorderFrames,
+        uint MaxDecFrameBuffering,
+        bool AspectRatioInfoPresentFlag,
+        bool OverscanInfoPresentFlag,
+        bool OverscanAppropriateFlag,
+        bool VideoSignalTypePresentFlag,
+        bool ColourDescriptionPresentFlag,
+        bool TimingInfoPresentFlag,
+        bool FixedFrameRateFlag,
+        bool PicStructPresentFlag,
+        bool LowDelayHrdFlag,
+        bool BitstreamRestrictionFlag)
+    {
+        internal static VuiParameters Default { get; } = new(
+            NalHrd: null,
+            VclHrd: null,
+            NumUnitsInTick: 0,
+            TimeScale: 0,
+            SarWidth: 0,
+            SarHeight: 0,
+            AspectRatioIdc: 0,
+            VideoFormat: 5,
+            VideoFullRangeFlag: 0,
+            ColourPrimaries: UnspecifiedColourValue,
+            TransferCharacteristics: UnspecifiedColourValue,
+            MatrixCoefficients: UnspecifiedColourValue,
+            MaxNumReorderFrames: 0,
+            MaxDecFrameBuffering: 0,
+            AspectRatioInfoPresentFlag: false,
+            OverscanInfoPresentFlag: false,
+            OverscanAppropriateFlag: false,
+            VideoSignalTypePresentFlag: false,
+            ColourDescriptionPresentFlag: false,
+            TimingInfoPresentFlag: false,
+            FixedFrameRateFlag: false,
+            PicStructPresentFlag: false,
+            LowDelayHrdFlag: false,
+            BitstreamRestrictionFlag: false);
+
+        internal bool CpbDpbDelaysPresentFlag => NalHrd is not null || VclHrd is not null;
+    }
+
+    internal sealed record SeqParameterSet(
+        byte SpsId,
+        byte ProfileIdc,
+        ConstraintFlags Constraints,
+        byte LevelIdc,
+        byte ChromaFormatIdc,
+        bool SeparateColourPlaneFlag,
+        byte BitDepthLumaMinus8,
+        byte BitDepthChromaMinus8,
+        bool QpPrimeYZeroTransformBypassFlag,
+        bool SeqScalingMatrixPresentFlag,
+        byte Log2MaxFrameNumMinus4,
+        byte PicOrderCntType,
+        byte Log2MaxPicOrderCntLsbMinus4,
+        uint MaxNumRefFrames,
+        uint PicWidthInMbsMinus1,
+        uint PicHeightInMapUnitsMinus1,
+        bool FrameMbsOnlyFlag,
+        bool MbAdaptiveFrameFieldFlag,
+        bool Direct8X8InferenceFlag,
+        uint FrameCropLeftOffset,
+        uint FrameCropRightOffset,
+        uint FrameCropTopOffset,
+        uint FrameCropBottomOffset,
+        VuiParameters Vui)
+    {
+        internal byte ChromaArrayType => SeparateColourPlaneFlag ? (byte)0 : ChromaFormatIdc;
+
+        // ITU-T H.264 7.4.2.1.1 Equations 7-18..7-21 & Table 6-1
+        internal uint CroppedWidth
         {
-            parse = (parse << 8) + buffer.ReadByte(true);
-
-            if (parse == 0x00000109)
+            get
             {
-                accessUnitDelimiterParse = 1;
-            }
-            else if (accessUnitDelimiterParse > 0)
-            {
-                --accessUnitDelimiterParse;
-
-                if (accessUnitDelimiterParse != 0) continue;
-
-                switch ((parse & 0xFF) >> 5)
-                {
-                    case 0: // I
-                    case 3: // SI
-                    case 5: // I, SI
-                        tag = "I";
-                        break;
-
-                    case 1: // I, P
-                    case 4: // SI, SP
-                    case 6: // I, SI, P, SP
-                        tag = "P";
-                        break;
-
-                    case 2: // I, P, B
-                    case 7: // I, SI, P, SP, B
-                        tag = "B";
-                        break;
-                }
-                if (stream.IsInitialized) return;
-            }
-            else if (parse is 0x00000127 or 0x00000167)
-            {
-                sequenceParameterSetParse = 3;
-            }
-            else if (sequenceParameterSetParse > 0)
-            {
-                --sequenceParameterSetParse;
-                if (!stream.IsInitialized)
-                    switch (sequenceParameterSetParse)
-                    {
-                        case 2:
-                            profile = (parse & 0xFF) switch
-                            {
-                                66 => "Baseline Profile",
-                                77 => "Main Profile",
-                                88 => "Extended Profile",
-                                100 => "High Profile",
-                                110 => "High 10 Profile",
-                                122 => "High 4:2:2 Profile",
-                                144 => "High 4:4:4 Profile",
-                                _ => "Unknown Profile"
-                            };
-                            break;
-
-                        case 1:
-                            constraintSet0Flag = (byte)((parse & 0x80) >> 7);
-                            constraintSet1Flag = (byte)((parse & 0x40) >> 6);
-                            constraintSet2Flag = (byte)((parse & 0x20) >> 5);
-                            constraintSet3Flag = (byte)((parse & 0x10) >> 4);
-                            break;
-
-                        case 0:
-                            var b = (byte)(parse & 0xFF);
-                            string level;
-                            if (b == 11 && constraintSet3Flag == 1)
-                            {
-                                level = "1b";
-                            }
-                            else
-                            {
-                                level = $"{b / 10:D}.{b - b / 10 * 10:D}";
-                            }
-                            stream.EncodingProfile = $"{profile} {level}";
-                            stream.IsVBR = true;
-                            stream.IsInitialized = true;
-                            break;
-                    }
+                var rawWidth = (PicWidthInMbsMinus1 + 1UL) * 16UL;
+                var cropUnitX = ChromaArrayType is 1 or 2 ? 2UL : 1UL;
+                var crop = ((ulong)FrameCropLeftOffset + FrameCropRightOffset) * cropUnitX;
+                var width = crop < rawWidth ? rawWidth - crop : rawWidth;
+                return width <= uint.MaxValue ? (uint)width : 0U;
             }
         }
+
+        internal uint CroppedHeight
+        {
+            get
+            {
+                var frameHeightFactor = FrameMbsOnlyFlag ? 1UL : 2UL;
+                var rawHeight = frameHeightFactor * (PicHeightInMapUnitsMinus1 + 1UL) * 16UL;
+                var subHeightC = ChromaArrayType == 1 ? 2UL : 1UL;
+                var cropUnitY = subHeightC * frameHeightFactor;
+                var crop = ((ulong)FrameCropTopOffset + FrameCropBottomOffset) * cropUnitY;
+                var height = crop < rawHeight ? rawHeight - crop : rawHeight;
+                return height <= uint.MaxValue ? (uint)height : 0U;
+            }
+        }
+    }
+
+    internal sealed record PicParameterSet(
+        byte PpsId,
+        byte SpsId,
+        bool EntropyCodingModeFlag,
+        bool BottomFieldPicOrderInFramePresentFlag,
+        uint NumSliceGroupsMinus1,
+        byte NumRefIdxL0DefaultActiveMinus1,
+        byte NumRefIdxL1DefaultActiveMinus1,
+        bool WeightedPredFlag,
+        byte WeightedBipredIdc,
+        int PicInitQpMinus26,
+        int ChromaQpIndexOffset,
+        bool DeblockingFilterControlPresentFlag,
+        bool ConstrainedIntraPredFlag,
+        bool RedundantPicCntPresentFlag,
+        bool Transform8X8ModeFlag);
+
+    internal sealed class ExtendedDataSet
+    {
+        internal SeqParameterSet?[] SeqParameterSets { get; } = new SeqParameterSet?[MaxSpsCount];
+        internal PicParameterSet?[] PicParameterSets { get; } = new PicParameterSet?[MaxPpsCount];
+
+        internal int ActiveSpsId { get; set; } = -1;
+        internal int ActivePpsId { get; set; } = -1;
+        internal int LastBufferingPeriodSpsId { get; set; } = -1;
+
+        internal byte PicStruct { get; set; } = UnknownPicStruct;
+        internal bool FieldPicturesSeen { get; set; }
+        internal bool HasOpenGopRecoveryPoints { get; set; }
+        internal bool HasPrefixNalUnits { get; set; }
+        internal byte? FramePackingArrangementType { get; set; }
+
+        internal bool IsX264 { get; set; }
+        internal string EncoderInfo { get; set; } = string.Empty;
+
+        internal int PesPacketsScanned { get; set; }
+        internal bool MetadataDirty { get; set; }
+
+        internal SeqParameterSet? GetActiveSps()
+        {
+            if ((uint)ActiveSpsId < MaxSpsCount && SeqParameterSets[ActiveSpsId] is { } active)
+                return active;
+
+            if ((uint)LastBufferingPeriodSpsId < MaxSpsCount &&
+                SeqParameterSets[LastBufferingPeriodSpsId] is { } bpSps)
+            {
+                return bpSps;
+            }
+
+            foreach (var sps in SeqParameterSets)
+            {
+                if (sps is not null)
+                    return sps;
+            }
+
+            return null;
+        }
+    }
+
+    private ref struct RbspBitReader
+    {
+        private readonly ReadOnlySpan<byte> _data;
+        private readonly long _totalBits;
+        private readonly long _rbspPayloadBits;
+        private long _bitOffset;
+
+        public RbspBitReader(ReadOnlySpan<byte> data)
+        {
+            _data = data;
+            _totalBits = (long)data.Length * 8;
+            _rbspPayloadBits = ComputeRbspPayloadBits(data);
+            _bitOffset = 0;
+        }
+
+        private static long ComputeRbspPayloadBits(ReadOnlySpan<byte> data)
+        {
+            for (var i = data.Length - 1; i >= 0; i--)
+            {
+                var b = data[i];
+                if (b == 0)
+                    continue;
+
+                var trailingZeros = BitOperations.TrailingZeroCount(b);
+                return i * 8L + (7 - trailingZeros);
+            }
+
+            return 0;
+        }
+
+        public bool HasMoreRbspData() => _bitOffset < _rbspPayloadBits;
+
+        public bool TryReadBit(out bool value)
+        {
+            if (_bitOffset >= _totalBits)
+            {
+                value = false;
+                return false;
+            }
+
+            var byteIndex = (int)(_bitOffset >> 3);
+            var bitShift = 7 - (int)(_bitOffset & 7);
+            _bitOffset++;
+            value = ((_data[byteIndex] >> bitShift) & 1) != 0;
+            return true;
+        }
+
+        public bool TryReadBits(int count, out uint value)
+        {
+            if ((uint)count > 32 || _bitOffset + count > _totalBits)
+            {
+                value = 0;
+                return false;
+            }
+
+            var result = 0U;
+            for (var i = 0; i < count; i++)
+            {
+                var byteIndex = (int)(_bitOffset >> 3);
+                var bitShift = 7 - (int)(_bitOffset & 7);
+                _bitOffset++;
+                result = (result << 1) | (uint)((_data[byteIndex] >> bitShift) & 1);
+            }
+
+            value = result;
+            return true;
+        }
+
+        public bool TrySkipBits(long count)
+        {
+            if (count < 0 || _bitOffset + count > _totalBits)
+                return false;
+
+            _bitOffset += count;
+            return true;
+        }
+
+        public bool TryReadUe(out uint value)
+        {
+            var leadingZeroBits = 0;
+            while (true)
+            {
+                if (!TryReadBit(out var bit))
+                {
+                    value = 0;
+                    return false;
+                }
+
+                if (bit)
+                    break;
+
+                if (++leadingZeroBits <= 31)
+                    continue;
+
+                value = 0;
+                return false;
+            }
+
+            if (leadingZeroBits == 0)
+            {
+                value = 0;
+                return true;
+            }
+
+            if (!TryReadBits(leadingZeroBits, out var suffix))
+            {
+                value = 0;
+                return false;
+            }
+
+            var codeNum = (1UL << leadingZeroBits) - 1UL + suffix;
+            if (codeNum > uint.MaxValue)
+            {
+                value = 0;
+                return false;
+            }
+
+            value = (uint)codeNum;
+            return true;
+        }
+
+        public bool TryReadSe(out int value)
+        {
+            if (!TryReadUe(out var codeNum))
+            {
+                value = 0;
+                return false;
+            }
+
+            var magnitude = (codeNum + 1L) >> 1;
+            var signedValue = (codeNum & 1U) != 0 ? magnitude : -magnitude;
+            if (signedValue is < int.MinValue or > int.MaxValue)
+            {
+                value = 0;
+                return false;
+            }
+
+            value = (int)signedValue;
+            return true;
+        }
+
+        public bool TrySkipUe() => TryReadUe(out _);
+
+        public bool TrySkipSe() => TryReadSe(out _);
+    }
+
+    internal static void SyncToPlaylistStream(TSVideoStream? source, TSVideoStream? target)
+    {
+        if (source is null || target is null || ReferenceEquals(source, target))
+            return;
+
+        if (source.ExtendedData is not ExtendedDataSet srcCtx || srcCtx.GetActiveSps() is null)
+            return;
+
+        if (!string.IsNullOrEmpty(source.EncodingProfile) && target.EncodingProfile != source.EncodingProfile)
+            target.EncodingProfile = source.EncodingProfile;
+
+        if (target.Width == 0 && source.Width > 0)
+            target.Width = source.Width;
+
+        if (target.Height == 0 && source.Height > 0)
+        {
+            target.Height = source.Height;
+            target.IsInterlaced = source.IsInterlaced;
+        }
+
+        if ((target.FrameRateEnumerator == 0 || target.FrameRateDenominator == 0) &&
+            source is { FrameRateEnumerator: > 0, FrameRateDenominator: > 0 })
+        {
+            target.FrameRateEnumerator = source.FrameRateEnumerator;
+            target.FrameRateDenominator = source.FrameRateDenominator;
+        }
+
+        if (target.AspectRatio == TSAspectRatio.Unknown && source.AspectRatio != TSAspectRatio.Unknown)
+            target.AspectRatio = source.AspectRatio;
+
+        if (target.ExtendedData is not ExtendedDataSet dstCtx || dstCtx.GetActiveSps() is null)
+        {
+            target.ExtendedData = srcCtx;
+            return;
+        }
+
+        if (ReferenceEquals(srcCtx, dstCtx))
+            return;
+
+        var changed = false;
+        if (dstCtx.PicStruct == UnknownPicStruct && srcCtx.PicStruct != UnknownPicStruct)
+        {
+            dstCtx.PicStruct = srcCtx.PicStruct;
+            changed = true;
+        }
+
+        if (!dstCtx.FieldPicturesSeen && srcCtx.FieldPicturesSeen)
+        {
+            dstCtx.FieldPicturesSeen = true;
+            changed = true;
+        }
+
+        if (!dstCtx.HasOpenGopRecoveryPoints && srcCtx.HasOpenGopRecoveryPoints)
+        {
+            dstCtx.HasOpenGopRecoveryPoints = true;
+            changed = true;
+        }
+
+        if (!dstCtx.HasPrefixNalUnits && srcCtx.HasPrefixNalUnits)
+        {
+            dstCtx.HasPrefixNalUnits = true;
+            changed = true;
+        }
+
+        if (dstCtx.FramePackingArrangementType is null && srcCtx.FramePackingArrangementType is not null)
+        {
+            dstCtx.FramePackingArrangementType = srcCtx.FramePackingArrangementType;
+            changed = true;
+        }
+
+        if (!dstCtx.IsX264 && srcCtx.IsX264)
+        {
+            dstCtx.IsX264 = true;
+            if (string.IsNullOrEmpty(dstCtx.EncoderInfo) && !string.IsNullOrEmpty(srcCtx.EncoderInfo))
+                dstCtx.EncoderInfo = srcCtx.EncoderInfo;
+            changed = true;
+        }
+
+        if (changed && dstCtx.GetActiveSps() is { } dstSps)
+        {
+            ApplyStreamMetadata(target, dstCtx, dstSps);
+        }
+    }
+
+    public static void Scan(TSVideoStream? stream, TSStreamBuffer? buffer, ref string? tag)
+    {
+        if (stream is null || buffer is null)
+            return;
+
+        if (stream.ExtendedData is not ExtendedDataSet context)
+        {
+            context = new ExtendedDataSet();
+            stream.ExtendedData = context;
+        }
+
+        var availableLong = buffer.Length - buffer.Position;
+        if (availableLong is < 4 or > int.MaxValue)
+        {
+            FinalizeScanState(stream, context);
+            return;
+        }
+
+        var totalBytes = (int)availableLong;
+        context.PesPacketsScanned++;
+
+        if (stream.IsInitialized)
+        {
+            ScanSliceTagFast(stream, buffer, totalBytes, context, ref tag);
+            return;
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(totalBytes);
+        try
+        {
+            var bytesRead = buffer.Read(rented.AsSpan(0, totalBytes));
+            if (bytesRead >= 4)
+            {
+                ScanNalStream(context, rented.AsSpan(0, bytesRead), ref tag);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+
+        FinalizeScanState(stream, context);
+    }
+
+    private static void ScanSliceTagFast(
+        TSVideoStream stream,
+        TSStreamBuffer buffer,
+        int totalBytes,
+        ExtendedDataSet context,
+        ref string? tag)
+    {
+        var prefixLength = Math.Min(totalBytes, FastScanChunkBytes);
+        var prefixRented = ArrayPool<byte>.Shared.Rent(prefixLength);
+        try
+        {
+            var prefixRead = buffer.Read(prefixRented.AsSpan(0, prefixLength));
+            if (prefixRead < 4)
+                return;
+
+            var needMoreData = ScanFastPrefixForSlice(
+                context,
+                prefixRented.AsSpan(0, prefixRead),
+                isCompleteBuffer: prefixRead >= totalBytes,
+                ref tag);
+
+            if (needMoreData && prefixRead < totalBytes)
+            {
+                var remaining = totalBytes - prefixRead;
+                var fullRented = ArrayPool<byte>.Shared.Rent(totalBytes);
+                try
+                {
+                    prefixRented.AsSpan(0, prefixRead).CopyTo(fullRented);
+                    var tailRead = buffer.Read(fullRented.AsSpan(prefixRead, remaining));
+                    ScanFastPrefixForSlice(
+                        context,
+                        fullRented.AsSpan(0, prefixRead + tailRead),
+                        isCompleteBuffer: true,
+                        ref tag);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(fullRented);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(prefixRented);
+        }
+
+        if (context.MetadataDirty)
+        {
+            FinalizeScanState(stream, context);
+        }
+    }
+
+    private static bool ScanFastPrefixForSlice(
+        ExtendedDataSet context,
+        ReadOnlySpan<byte> data,
+        bool isCompleteBuffer,
+        ref string? tag)
+    {
+        string? audFallbackTag = null;
+        string? nonFirstMbSliceFallbackTag = null;
+        var audCount = 0;
+
+        var searchOffset = 0;
+        while (searchOffset <= data.Length - 4)
+        {
+            var relStart = data[searchOffset..].IndexOf(StartCode3);
+            if (relStart < 0)
+                break;
+
+            var nalStart = searchOffset + relStart + 3;
+            if (nalStart >= data.Length)
+                break;
+
+            var nextRel = data[nalStart..].IndexOf(StartCode3);
+            int nalEnd;
+            if (nextRel >= 0)
+            {
+                var nextCodePos = nalStart + nextRel;
+                nalEnd = nextCodePos > nalStart && data[nextCodePos - 1] == 0x00
+                    ? nextCodePos - 1
+                    : nextCodePos;
+                searchOffset = nextCodePos;
+            }
+            else
+            {
+                nalEnd = data.Length;
+                searchOffset = data.Length;
+            }
+
+            var nalSpan = data[nalStart..nalEnd];
+            if (nalSpan.IsEmpty || (nalSpan[0] & 0x80) != 0)
+                continue;
+
+            var nalType = (AvcNalUnitType)(nalSpan[0] & 0x1F);
+
+            // Track mid-stream SPS/PPS updates (multi-PPS encoders or seamless-branched GOPs).
+            if (nalType is AvcNalUnitType.SEQ_PARAMETER_SET or AvcNalUnitType.PIC_PARAMETER_SET)
+            {
+                if (nextRel < 0 && !isCompleteBuffer)
+                    return true;
+
+                ProcessNonVclNalUnit(context, nalType, nalSpan[1..]);
+                continue;
+            }
+
+            if (nalType == AvcNalUnitType.ACCESS_UNIT_DELIMITER)
+            {
+                audCount++;
+                // Stop before a second picture/field in the same PES packet (e.g. PAFF I+P field pair).
+                if (audCount > 1 && (tag is not null || audFallbackTag is not null))
+                    break;
+
+                if (audFallbackTag is null && nalSpan.Length >= 2)
+                    audFallbackTag = ParseAudPrimaryPicType(nalSpan[1]);
+
+                continue;
+            }
+
+            if (nalType == AvcNalUnitType.PREFIX_NAL_UNIT)
+            {
+                context.HasPrefixNalUnits = true;
+                continue;
+            }
+
+            if (!IsPrimaryVclSliceNal(nalType))
+                continue;
+
+            // Ensure the slice header is not truncated at the 4 KB fast-path boundary.
+            if (nextRel < 0 && !isCompleteBuffer && nalSpan.Length < SliceHeaderMaxBytes)
+                return true;
+
+            var sliceTag = ParseSliceHeader(context, nalSpan[1..], nalType, out var isFirstMbInSlice);
+            if (sliceTag is null)
+                continue;
+
+            if (isFirstMbInSlice)
+            {
+                tag ??= sliceTag;
+                return false;
+            }
+
+            nonFirstMbSliceFallbackTag ??= sliceTag;
+        }
+
+        if (tag is null && !isCompleteBuffer)
+            return true;
+
+        tag ??= nonFirstMbSliceFallbackTag ?? audFallbackTag;
+        return false;
+    }
+
+    private static void ScanNalStream(
+        ExtendedDataSet context,
+        ReadOnlySpan<byte> data,
+        ref string? tag)
+    {
+        string? audFallbackTag = null;
+        string? nonFirstMbSliceFallbackTag = null;
+        var audCount = 0;
+
+        var searchOffset = 0;
+        while (searchOffset <= data.Length - 4)
+        {
+            var relStart = data[searchOffset..].IndexOf(StartCode3);
+            if (relStart < 0)
+                break;
+
+            var nalStart = searchOffset + relStart + 3;
+            if (nalStart >= data.Length)
+                break;
+
+            var nextRel = data[nalStart..].IndexOf(StartCode3);
+            int nalEnd;
+            if (nextRel >= 0)
+            {
+                var nextCodePos = nalStart + nextRel;
+                nalEnd = nextCodePos > nalStart && data[nextCodePos - 1] == 0x00
+                    ? nextCodePos - 1
+                    : nextCodePos;
+                searchOffset = nextCodePos;
+            }
+            else
+            {
+                nalEnd = data.Length;
+                searchOffset = data.Length;
+            }
+
+            var nalSpan = data[nalStart..nalEnd];
+            if (nalSpan.IsEmpty || (nalSpan[0] & 0x80) != 0)
+                continue;
+
+            var nalType = (AvcNalUnitType)(nalSpan[0] & 0x1F);
+            var rawPayload = nalSpan[1..];
+
+            if (nalType == AvcNalUnitType.ACCESS_UNIT_DELIMITER)
+            {
+                audCount++;
+                if (audCount > 1 && (tag is not null || audFallbackTag is not null) && context.GetActiveSps() is not null)
+                    break;
+
+                if (audFallbackTag is null && !rawPayload.IsEmpty)
+                    audFallbackTag = ParseAudPrimaryPicType(rawPayload[0]);
+
+                continue;
+            }
+
+            if (IsPrimaryVclSliceNal(nalType))
+            {
+                var sliceTag = ParseSliceHeader(context, rawPayload, nalType, out var isFirstMbInSlice);
+                if (sliceTag is not null)
+                {
+                    if (isFirstMbInSlice && tag is null)
+                    {
+                        tag = sliceTag;
+                    }
+                    else
+                    {
+                        nonFirstMbSliceFallbackTag ??= sliceTag;
+                    }
+                }
+
+                // All parameter sets and prefix SEIs precede the first VCL slice of an access unit (H.264 7.4.1.2.3).
+                if (tag is not null && context.GetActiveSps() is not null)
+                    return;
+
+                continue;
+            }
+
+            ProcessNonVclNalUnit(context, nalType, rawPayload);
+        }
+
+        tag ??= nonFirstMbSliceFallbackTag ?? audFallbackTag;
+    }
+
+    private static void ProcessNonVclNalUnit(
+        ExtendedDataSet context,
+        AvcNalUnitType nalType,
+        ReadOnlySpan<byte> rawPayload)
+    {
+        switch (nalType)
+        {
+            case AvcNalUnitType.SEQ_PARAMETER_SET:
+                ParseWithRbsp(rawPayload, context, ParseSeqParameterSet);
+                break;
+
+            case AvcNalUnitType.PIC_PARAMETER_SET:
+                ParseWithRbsp(rawPayload, context, ParsePicParameterSet);
+                break;
+
+            case AvcNalUnitType.SEI:
+                ParseWithRbsp(rawPayload, context, ParseSei);
+                break;
+
+            case AvcNalUnitType.PREFIX_NAL_UNIT:
+                context.HasPrefixNalUnits = true;
+                break;
+        }
+    }
+
+    private static bool IsPrimaryVclSliceNal(AvcNalUnitType nalType) =>
+        nalType is AvcNalUnitType.CODED_SLICE_NON_IDR
+            or AvcNalUnitType.CODED_SLICE_DATA_PARTITION_A
+            or AvcNalUnitType.CODED_SLICE_IDR;
+
+    // ITU-T H.264 Table 7-5: primary_pic_type in access_unit_delimiter_rbsp()
+    private static string? ParseAudPrimaryPicType(byte audPayloadByte) =>
+        (audPayloadByte >> 5) switch
+        {
+            0 or 3 or 5 => "I", // I; SI; I, SI
+            1 or 4 or 6 => "P", // I, P; SI, SP; I, SI, P, SP
+            2 or 7 => "B",      // I, P, B; I, SI, P, SP, B
+            _ => null
+        };
+
+    private delegate void RbspHandler(ReadOnlySpan<byte> rbsp, ExtendedDataSet context);
+
+    private static void ParseWithRbsp(ReadOnlySpan<byte> rawPayload, ExtendedDataSet context, RbspHandler handler)
+    {
+        if (rawPayload.IsEmpty)
+            return;
+
+        if (rawPayload.Length <= StackUnescapeThreshold)
+        {
+            Span<byte> stackBuffer = stackalloc byte[StackUnescapeThreshold];
+            var length = UnescapeRbsp(rawPayload, stackBuffer);
+            handler(stackBuffer[..length], context);
+            return;
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(rawPayload.Length);
+        try
+        {
+            var length = UnescapeRbsp(rawPayload, rented.AsSpan(0, rawPayload.Length));
+            handler(rented.AsSpan(0, length), context);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static int UnescapeRbsp(ReadOnlySpan<byte> source, Span<byte> destination)
+    {
+        var zeroCount = 0;
+        var written = 0;
+
+        foreach (var current in source)
+        {
+            if (zeroCount >= 2 && current == 0x03)
+            {
+                // ITU-T H.264 7.4.1: emulation_prevention_three_byte (0x03 following 0x00 0x00)
+                zeroCount = 0;
+                continue;
+            }
+
+            destination[written++] = current;
+            zeroCount = current == 0x00 ? zeroCount + 1 : 0;
+        }
+
+        return written;
+    }
+
+    // ITU-T H.264 7.3.3: slice_header()
+    private static string? ParseSliceHeader(
+        ExtendedDataSet context,
+        ReadOnlySpan<byte> rawPayload,
+        AvcNalUnitType nalType,
+        out bool isFirstMbInSlice)
+    {
+        isFirstMbInSlice = false;
+        if (rawPayload.IsEmpty)
+            return null;
+
+        Span<byte> headerRbsp = stackalloc byte[SliceHeaderMaxBytes];
+        var sliceSourceLen = Math.Min(rawPayload.Length, SliceHeaderMaxBytes);
+        var rbspLen = UnescapeRbsp(rawPayload[..sliceSourceLen], headerRbsp);
+
+        var reader = new RbspBitReader(headerRbsp[..rbspLen]);
+
+        if (!reader.TryReadUe(out var firstMbInSlice) ||
+            !reader.TryReadUe(out var sliceType) ||
+            !reader.TryReadUe(out var ppsId) ||
+            ppsId >= MaxPpsCount)
+        {
+            return null;
+        }
+
+        isFirstMbInSlice = firstMbInSlice == 0;
+
+        // ITU-T H.264 Table 7-6:
+        // 0, 5 = P; 1, 6 = B; 2, 7 = I; 3, 8 = SP; 4, 9 = SI
+        var tag = sliceType switch
+        {
+            0 or 5 or 3 or 8 => "P",
+            1 or 6 => "B",
+            2 or 7 or 4 or 9 => "I",
+            _ => null
+        };
+
+        if (tag is null)
+            return null;
+
+        // H.264 7.4.3: IDR pictures shall contain only I or SI slices.
+        if (nalType == AvcNalUnitType.CODED_SLICE_IDR && tag != "I")
+            return null;
+
+        SeqParameterSet? activeSps = null;
+        if (context.PicParameterSets[ppsId] is { } pps)
+        {
+            context.ActivePpsId = (int)ppsId;
+            if (context.SeqParameterSets[pps.SpsId] is { } sps)
+            {
+                activeSps = sps;
+                if (context.ActiveSpsId != pps.SpsId)
+                {
+                    context.ActiveSpsId = pps.SpsId;
+                    context.MetadataDirty = true;
+                }
+            }
+        }
+
+        activeSps ??= context.GetActiveSps();
+        if (activeSps is { FrameMbsOnlyFlag: false } &&
+            (!activeSps.SeparateColourPlaneFlag || reader.TrySkipBits(2)) &&
+            reader.TrySkipBits(activeSps.Log2MaxFrameNumMinus4 + 4) &&
+            reader.TryReadBit(out var fieldPicFlag) &&
+            fieldPicFlag &&
+            !context.FieldPicturesSeen)
+        {
+            context.FieldPicturesSeen = true;
+            context.MetadataDirty = true;
+        }
+
+        return tag;
+    }
+
+    // NAL 7 - seq_parameter_set_data() (ITU-T H.264 7.3.2.1.1)
+    private static void ParseSeqParameterSet(ReadOnlySpan<byte> rbsp, ExtendedDataSet context)
+    {
+        if (rbsp.Length < 4)
+            return;
+
+        var reader = new RbspBitReader(rbsp);
+
+        if (!reader.TryReadBits(8, out var profileIdcRaw) ||
+            !reader.TryReadBits(8, out var constraintByteRaw) ||
+            !reader.TryReadBits(8, out var levelIdcRaw) ||
+            !reader.TryReadUe(out var spsId) ||
+            spsId >= MaxSpsCount)
+        {
+            return;
+        }
+
+        var profileIdc = (byte)profileIdcRaw;
+        var constraints = ConstraintFlags.FromByte((byte)constraintByteRaw);
+        var levelIdc = (byte)levelIdcRaw;
+
+        byte chromaFormatIdc = 1; // 4:2:0 default per H.264 7.4.2.1.1
+        var separateColourPlaneFlag = false;
+        byte bitDepthLumaMinus8 = 0;
+        byte bitDepthChromaMinus8 = 0;
+        var qpPrimeYZeroTransformBypassFlag = false;
+        var seqScalingMatrixPresentFlag = false;
+
+        if (HasHighProfileChromaHeader(profileIdc))
+        {
+            if (!reader.TryReadUe(out var chromaFormatRaw) || chromaFormatRaw > 3)
+                return;
+
+            chromaFormatIdc = (byte)chromaFormatRaw;
+            if (chromaFormatIdc == 3 && !reader.TryReadBit(out separateColourPlaneFlag))
+                return;
+
+            if (!reader.TryReadUe(out var bitDepthLumaRaw) || bitDepthLumaRaw > 6 ||
+                !reader.TryReadUe(out var bitDepthChromaRaw) || bitDepthChromaRaw > 6 ||
+                !reader.TryReadBit(out qpPrimeYZeroTransformBypassFlag) ||
+                !reader.TryReadBit(out seqScalingMatrixPresentFlag))
+            {
+                return;
+            }
+
+            bitDepthLumaMinus8 = (byte)bitDepthLumaRaw;
+            bitDepthChromaMinus8 = (byte)bitDepthChromaRaw;
+
+            if (seqScalingMatrixPresentFlag)
+            {
+                var scalingListCount = chromaFormatIdc != 3 ? 8 : 12;
+                for (var i = 0; i < scalingListCount; i++)
+                {
+                    if (!reader.TryReadBit(out var scalingListPresent))
+                        return;
+
+                    if (scalingListPresent && !TrySkipScalingList(ref reader, i < 6 ? 16 : 64))
+                        return;
+                }
+            }
+        }
+
+        if (!reader.TryReadUe(out var log2MaxFrameNumMinus4) || log2MaxFrameNumMinus4 > 12 ||
+            !reader.TryReadUe(out var picOrderCntType) || picOrderCntType > 2)
+        {
+            return;
+        }
+
+        byte log2MaxPicOrderCntLsbMinus4 = 0;
+        switch (picOrderCntType)
+        {
+            case 0:
+            {
+                if (!reader.TryReadUe(out var pocLsb) || pocLsb > 12)
+                    return;
+
+                log2MaxPicOrderCntLsbMinus4 = (byte)pocLsb;
+                break;
+            }
+
+            case 1:
+            {
+                if (!reader.TrySkipBits(1) || // delta_pic_order_always_zero_flag
+                    !reader.TrySkipSe() ||    // offset_for_non_ref_pic
+                    !reader.TrySkipSe() ||    // offset_for_top_to_bottom_field
+                    !reader.TryReadUe(out var numRefFramesInPocCycle) ||
+                    numRefFramesInPocCycle > MaxRefFramesInPocCycle)
+                {
+                    return;
+                }
+
+                for (var i = 0U; i < numRefFramesInPocCycle; i++)
+                {
+                    if (!reader.TrySkipSe()) // offset_for_ref_frame[i]
+                        return;
+                }
+
+                break;
+            }
+        }
+
+        if (!reader.TryReadUe(out var maxNumRefFrames) ||
+            !reader.TrySkipBits(1) || // gaps_in_frame_num_value_allowed_flag
+            !reader.TryReadUe(out var picWidthInMbsMinus1) ||
+            !reader.TryReadUe(out var picHeightInMapUnitsMinus1) ||
+            !reader.TryReadBit(out var frameMbsOnlyFlag))
+        {
+            return;
+        }
+
+        var mbAdaptiveFrameFieldFlag = false;
+        if (!frameMbsOnlyFlag && !reader.TryReadBit(out mbAdaptiveFrameFieldFlag))
+            return;
+
+        if (!reader.TryReadBit(out var direct8X8InferenceFlag) ||
+            !reader.TryReadBit(out var frameCroppingFlag))
+        {
+            return;
+        }
+
+        var cropLeft = 0U;
+        var cropRight = 0U;
+        var cropTop = 0U;
+        var cropBottom = 0U;
+        if (frameCroppingFlag)
+        {
+            if (!reader.TryReadUe(out cropLeft) ||
+                !reader.TryReadUe(out cropRight) ||
+                !reader.TryReadUe(out cropTop) ||
+                !reader.TryReadUe(out cropBottom))
+            {
+                return;
+            }
+        }
+
+        var vui = VuiParameters.Default;
+        if (reader.TryReadBit(out var vuiPresent) && vuiPresent)
+        {
+            // Keep the valid core SPS even if optional trailing VUI bits are truncated by a non-compliant muxer.
+            if (!TryParseVuiParameters(ref reader, out var parsedVui))
+                parsedVui = VuiParameters.Default;
+
+            vui = parsedVui;
+        }
+
+        var sps = new SeqParameterSet(
+            SpsId: (byte)spsId,
+            ProfileIdc: profileIdc,
+            Constraints: constraints,
+            LevelIdc: levelIdc,
+            ChromaFormatIdc: chromaFormatIdc,
+            SeparateColourPlaneFlag: separateColourPlaneFlag,
+            BitDepthLumaMinus8: bitDepthLumaMinus8,
+            BitDepthChromaMinus8: bitDepthChromaMinus8,
+            QpPrimeYZeroTransformBypassFlag: qpPrimeYZeroTransformBypassFlag,
+            SeqScalingMatrixPresentFlag: seqScalingMatrixPresentFlag,
+            Log2MaxFrameNumMinus4: (byte)log2MaxFrameNumMinus4,
+            PicOrderCntType: (byte)picOrderCntType,
+            Log2MaxPicOrderCntLsbMinus4: log2MaxPicOrderCntLsbMinus4,
+            MaxNumRefFrames: maxNumRefFrames,
+            PicWidthInMbsMinus1: picWidthInMbsMinus1,
+            PicHeightInMapUnitsMinus1: picHeightInMapUnitsMinus1,
+            FrameMbsOnlyFlag: frameMbsOnlyFlag,
+            MbAdaptiveFrameFieldFlag: mbAdaptiveFrameFieldFlag,
+            Direct8X8InferenceFlag: direct8X8InferenceFlag,
+            FrameCropLeftOffset: cropLeft,
+            FrameCropRightOffset: cropRight,
+            FrameCropTopOffset: cropTop,
+            FrameCropBottomOffset: cropBottom,
+            Vui: vui);
+
+        var previous = context.SeqParameterSets[spsId];
+        context.SeqParameterSets[spsId] = sps;
+        if (previous != sps)
+            context.MetadataDirty = true;
+    }
+
+    private static bool HasHighProfileChromaHeader(byte profileIdc) =>
+        profileIdc is 44 or 83 or 86 or 100 or 110 or 118 or 122 or 128 or 134 or 135 or 138 or 139 or 144 or 244;
+
+    // ITU-T H.264 7.3.2.1.1.1: scaling_list()
+    private static bool TrySkipScalingList(ref RbspBitReader reader, int sizeOfScalingList)
+    {
+        var lastScale = 8;
+        var nextScale = 8;
+
+        for (var j = 0; j < sizeOfScalingList; j++)
+        {
+            if (nextScale != 0)
+            {
+                if (!reader.TryReadSe(out var deltaScale))
+                    return false;
+
+                nextScale = ((lastScale + deltaScale) % 256 + 256) % 256;
+            }
+
+            lastScale = nextScale == 0 ? lastScale : nextScale;
+        }
+
+        return true;
+    }
+
+    // ITU-T H.264 Annex E.1.1: vui_parameters()
+    private static bool TryParseVuiParameters(ref RbspBitReader reader, out VuiParameters vui)
+    {
+        vui = VuiParameters.Default;
+
+        if (!reader.TryReadBit(out var aspectRatioInfoPresent))
+            return false;
+
+        byte aspectRatioIdc = 0;
+        ushort sarWidth = 0;
+        ushort sarHeight = 0;
+        if (aspectRatioInfoPresent)
+        {
+            if (!reader.TryReadBits(8, out var arIdc))
+                return false;
+
+            aspectRatioIdc = (byte)arIdc;
+            if (aspectRatioIdc == ExtendedSarIdc)
+            {
+                if (!reader.TryReadBits(16, out var sw) ||
+                    !reader.TryReadBits(16, out var sh))
+                {
+                    return false;
+                }
+
+                sarWidth = (ushort)sw;
+                sarHeight = (ushort)sh;
+            }
+        }
+
+        if (!reader.TryReadBit(out var overscanInfoPresent))
+            return false;
+
+        var overscanAppropriate = false;
+        if (overscanInfoPresent && !reader.TryReadBit(out overscanAppropriate))
+            return false;
+
+        if (!reader.TryReadBit(out var videoSignalTypePresent))
+            return false;
+
+        byte videoFormat = 5;
+        byte videoFullRangeFlag = 0;
+        var colourDescriptionPresent = false;
+        var colourPrimaries = UnspecifiedColourValue;
+        var transferCharacteristics = UnspecifiedColourValue;
+        var matrixCoefficients = UnspecifiedColourValue;
+
+        if (videoSignalTypePresent)
+        {
+            if (!reader.TryReadBits(3, out var vf) ||
+                !reader.TryReadBits(1, out var vfr) ||
+                !reader.TryReadBit(out colourDescriptionPresent))
+            {
+                return false;
+            }
+
+            videoFormat = (byte)vf;
+            videoFullRangeFlag = (byte)vfr;
+
+            if (colourDescriptionPresent)
+            {
+                if (!reader.TryReadBits(8, out var cp) ||
+                    !reader.TryReadBits(8, out var tc) ||
+                    !reader.TryReadBits(8, out var mc))
+                {
+                    return false;
+                }
+
+                colourPrimaries = (byte)cp;
+                transferCharacteristics = (byte)tc;
+                matrixCoefficients = (byte)mc;
+            }
+        }
+
+        if (!reader.TryReadBit(out var chromaLocInfoPresent))
+            return false;
+
+        if (chromaLocInfoPresent && (!reader.TrySkipUe() || !reader.TrySkipUe()))
+            return false;
+
+        if (!reader.TryReadBit(out var timingInfoPresent))
+            return false;
+
+        var numUnitsInTick = 0U;
+        var timeScale = 0U;
+        var fixedFrameRateFlag = false;
+        if (timingInfoPresent)
+        {
+            if (!reader.TryReadBits(32, out numUnitsInTick) ||
+                !reader.TryReadBits(32, out timeScale) ||
+                !reader.TryReadBit(out fixedFrameRateFlag))
+            {
+                return false;
+            }
+        }
+
+        if (!reader.TryReadBit(out var nalHrdPresent))
+            return false;
+
+        HrdParameters? nalHrd = null;
+        if (nalHrdPresent && !TryParseHrdParameters(ref reader, out nalHrd))
+            return false;
+
+        if (!reader.TryReadBit(out var vclHrdPresent))
+            return false;
+
+        HrdParameters? vclHrd = null;
+        if (vclHrdPresent && !TryParseHrdParameters(ref reader, out vclHrd))
+            return false;
+
+        var lowDelayHrdFlag = false;
+        if ((nalHrdPresent || vclHrdPresent) && !reader.TryReadBit(out lowDelayHrdFlag))
+            return false;
+
+        if (!reader.TryReadBit(out var picStructPresent) ||
+            !reader.TryReadBit(out var bitstreamRestrictionFlag))
+        {
+            return false;
+        }
+
+        var maxNumReorderFrames = 0U;
+        var maxDecFrameBuffering = 0U;
+        if (bitstreamRestrictionFlag)
+        {
+            if (!reader.TrySkipBits(1) || // motion_vectors_over_pic_boundaries_flag
+                !reader.TrySkipUe() ||    // max_bytes_per_pic_denom
+                !reader.TrySkipUe() ||    // max_bits_per_mb_denom
+                !reader.TrySkipUe() ||    // log2_max_mv_length_horizontal
+                !reader.TrySkipUe() ||    // log2_max_mv_length_vertical
+                !reader.TryReadUe(out maxNumReorderFrames) ||
+                !reader.TryReadUe(out maxDecFrameBuffering))
+            {
+                return false;
+            }
+        }
+
+        vui = new VuiParameters(
+            NalHrd: nalHrd,
+            VclHrd: vclHrd,
+            NumUnitsInTick: numUnitsInTick,
+            TimeScale: timeScale,
+            SarWidth: sarWidth,
+            SarHeight: sarHeight,
+            AspectRatioIdc: aspectRatioIdc,
+            VideoFormat: videoFormat,
+            VideoFullRangeFlag: videoFullRangeFlag,
+            ColourPrimaries: colourPrimaries,
+            TransferCharacteristics: transferCharacteristics,
+            MatrixCoefficients: matrixCoefficients,
+            MaxNumReorderFrames: maxNumReorderFrames,
+            MaxDecFrameBuffering: maxDecFrameBuffering,
+            AspectRatioInfoPresentFlag: aspectRatioInfoPresent,
+            OverscanInfoPresentFlag: overscanInfoPresent,
+            OverscanAppropriateFlag: overscanAppropriate,
+            VideoSignalTypePresentFlag: videoSignalTypePresent,
+            ColourDescriptionPresentFlag: colourDescriptionPresent,
+            TimingInfoPresentFlag: timingInfoPresent,
+            FixedFrameRateFlag: fixedFrameRateFlag,
+            PicStructPresentFlag: picStructPresent,
+            LowDelayHrdFlag: lowDelayHrdFlag,
+            BitstreamRestrictionFlag: bitstreamRestrictionFlag);
+
+        return true;
+    }
+
+    // ITU-T H.264 Annex E.1.2: hrd_parameters()
+    private static bool TryParseHrdParameters(ref RbspBitReader reader, out HrdParameters? hrd)
+    {
+        hrd = null;
+
+        if (!reader.TryReadUe(out var cpbCntMinus1) || cpbCntMinus1 > MaxCpbCountMinus1 ||
+            !reader.TryReadBits(4, out var bitRateScale) ||
+            !reader.TryReadBits(4, out var cpbSizeScale))
+        {
+            return false;
+        }
+
+        var bitRateShift = 6 + (int)bitRateScale;
+        var cpbSizeShift = 4 + (int)cpbSizeScale;
+        var schedSel = new List<HrdSchedSelEntry>((int)cpbCntMinus1 + 1);
+
+        for (var i = 0U; i <= cpbCntMinus1; i++)
+        {
+            if (!reader.TryReadUe(out var bitRateValueMinus1) ||
+                !reader.TryReadUe(out var cpbSizeValueMinus1) ||
+                !reader.TryReadBit(out var cbrFlag))
+            {
+                return false;
+            }
+
+            var bitRateValue = (bitRateValueMinus1 + 1UL) << bitRateShift;
+            var cpbSizeValue = (cpbSizeValueMinus1 + 1UL) << cpbSizeShift;
+            schedSel.Add(new HrdSchedSelEntry(bitRateValue, cpbSizeValue, cbrFlag));
+        }
+
+        if (!reader.TryReadBits(5, out var initDelay) ||
+            !reader.TryReadBits(5, out var cpbDelay) ||
+            !reader.TryReadBits(5, out var dpbDelay) ||
+            !reader.TryReadBits(5, out var timeOffsetLength))
+        {
+            return false;
+        }
+
+        hrd = new HrdParameters(
+            SchedSel: schedSel,
+            InitialCpbRemovalDelayLengthMinus1: (byte)initDelay,
+            CpbRemovalDelayLengthMinus1: (byte)cpbDelay,
+            DpbOutputDelayLengthMinus1: (byte)dpbDelay,
+            TimeOffsetLength: (byte)timeOffsetLength);
+
+        return true;
+    }
+
+    // NAL 8 - pic_parameter_set_rbsp() (ITU-T H.264 7.3.2.2)
+    private static void ParsePicParameterSet(ReadOnlySpan<byte> rbsp, ExtendedDataSet context)
+    {
+        var reader = new RbspBitReader(rbsp);
+
+        if (!reader.TryReadUe(out var ppsId) || ppsId >= MaxPpsCount ||
+            !reader.TryReadUe(out var spsId) || spsId >= MaxSpsCount ||
+            !reader.TryReadBit(out var entropyCodingModeFlag) ||
+            !reader.TryReadBit(out var bottomFieldPicOrderInFramePresentFlag) ||
+            !reader.TryReadUe(out var numSliceGroupsMinus1) || numSliceGroupsMinus1 > MaxSliceGroupsMinus1)
+        {
+            return;
+        }
+
+        if (numSliceGroupsMinus1 > 0)
+        {
+            if (!reader.TryReadUe(out var sliceGroupMapType) || sliceGroupMapType > 6)
+                return;
+
+            switch (sliceGroupMapType)
+            {
+                case 0:
+                    for (var i = 0U; i <= numSliceGroupsMinus1; i++)
+                    {
+                        if (!reader.TrySkipUe())
+                            return;
+                    }
+                    break;
+
+                case 2:
+                    for (var i = 0U; i < numSliceGroupsMinus1; i++)
+                    {
+                        if (!reader.TrySkipUe() || !reader.TrySkipUe())
+                            return;
+                    }
+                    break;
+
+                case 3 or 4 or 5:
+                    if (!reader.TrySkipBits(1) || !reader.TrySkipUe())
+                        return;
+                    break;
+
+                case 6:
+                    if (!reader.TryReadUe(out var picSizeInMapUnitsMinus1))
+                        return;
+
+                    var groupIdBits = BitOperations.Log2(numSliceGroupsMinus1) + 1;
+                    var totalBits = (picSizeInMapUnitsMinus1 + 1L) * groupIdBits;
+                    if (!reader.TrySkipBits(totalBits))
+                        return;
+                    break;
+            }
+        }
+
+        if (!reader.TryReadUe(out var numRefIdxL0Minus1) || numRefIdxL0Minus1 > 31 ||
+            !reader.TryReadUe(out var numRefIdxL1Minus1) || numRefIdxL1Minus1 > 31 ||
+            !reader.TryReadBit(out var weightedPredFlag) ||
+            !reader.TryReadBits(2, out var weightedBipredIdc) ||
+            !reader.TryReadSe(out var picInitQpMinus26) ||
+            !reader.TrySkipSe() || // pic_init_qs_minus26
+            !reader.TryReadSe(out var chromaQpIndexOffset) ||
+            !reader.TryReadBit(out var deblockingFilterControlPresentFlag) ||
+            !reader.TryReadBit(out var constrainedIntraPredFlag) ||
+            !reader.TryReadBit(out var redundantPicCntPresentFlag))
+        {
+            return;
+        }
+
+        var transform8X8ModeFlag = false;
+        if (reader.HasMoreRbspData())
+        {
+            reader.TryReadBit(out transform8X8ModeFlag);
+        }
+
+        context.PicParameterSets[ppsId] = new PicParameterSet(
+            PpsId: (byte)ppsId,
+            SpsId: (byte)spsId,
+            EntropyCodingModeFlag: entropyCodingModeFlag,
+            BottomFieldPicOrderInFramePresentFlag: bottomFieldPicOrderInFramePresentFlag,
+            NumSliceGroupsMinus1: numSliceGroupsMinus1,
+            NumRefIdxL0DefaultActiveMinus1: (byte)numRefIdxL0Minus1,
+            NumRefIdxL1DefaultActiveMinus1: (byte)numRefIdxL1Minus1,
+            WeightedPredFlag: weightedPredFlag,
+            WeightedBipredIdc: (byte)weightedBipredIdc,
+            PicInitQpMinus26: picInitQpMinus26,
+            ChromaQpIndexOffset: chromaQpIndexOffset,
+            DeblockingFilterControlPresentFlag: deblockingFilterControlPresentFlag,
+            ConstrainedIntraPredFlag: constrainedIntraPredFlag,
+            RedundantPicCntPresentFlag: redundantPicCntPresentFlag,
+            Transform8X8ModeFlag: transform8X8ModeFlag);
+    }
+
+    // NAL 6 - sei_rbsp() (ITU-T H.264 7.3.2.3)
+    private static void ParseSei(ReadOnlySpan<byte> rbsp, ExtendedDataSet context)
+    {
+        var offset = 0;
+        while (offset < rbsp.Length)
+        {
+            // Stop at byte-aligned rbsp_trailing_bits() (0x80).
+            if (offset == rbsp.Length - 1 && rbsp[offset] == 0x80)
+                break;
+
+            var payloadType = 0U;
+            while (offset < rbsp.Length && rbsp[offset] == 0xFF)
+            {
+                payloadType += 255U;
+                offset++;
+            }
+
+            if (offset >= rbsp.Length)
+                break;
+
+            payloadType += rbsp[offset++];
+
+            var payloadSize = 0U;
+            while (offset < rbsp.Length && rbsp[offset] == 0xFF)
+            {
+                payloadSize += 255U;
+                offset++;
+            }
+
+            if (offset >= rbsp.Length)
+                break;
+
+            payloadSize += rbsp[offset++];
+
+            var remaining = rbsp.Length - offset;
+            if (remaining <= 0)
+                break;
+
+            var clampedSize = (int)Math.Min(payloadSize, (uint)remaining);
+            var payload = rbsp.Slice(offset, clampedSize);
+            DispatchSeiPayload((AvcSeiPayloadType)payloadType, payload, context);
+
+            offset += clampedSize;
+        }
+    }
+
+    private static void DispatchSeiPayload(
+        AvcSeiPayloadType payloadType,
+        ReadOnlySpan<byte> payload,
+        ExtendedDataSet context)
+    {
+        switch (payloadType)
+        {
+            case AvcSeiPayloadType.BUFFERING_PERIOD:
+                ParseSeiBufferingPeriod(payload, context);
+                break;
+
+            case AvcSeiPayloadType.PIC_TIMING:
+                ParseSeiPicTiming(payload, context);
+                break;
+
+            case AvcSeiPayloadType.USER_DATA_UNREGISTERED:
+                ParseSeiUserDataUnregistered(payload, context);
+                break;
+
+            case AvcSeiPayloadType.RECOVERY_POINT:
+                ParseSeiRecoveryPoint(payload, context);
+                break;
+
+            case AvcSeiPayloadType.FRAME_PACKING_ARRANGEMENT:
+                ParseSeiFramePackingArrangement(payload, context);
+                break;
+        }
+    }
+
+    // SEI 0 - buffering_period (ITU-T H.264 Annex D.1.1)
+    private static void ParseSeiBufferingPeriod(ReadOnlySpan<byte> payload, ExtendedDataSet context)
+    {
+        var reader = new RbspBitReader(payload);
+        if (!reader.TryReadUe(out var spsId) || spsId >= MaxSpsCount)
+            return;
+
+        context.LastBufferingPeriodSpsId = (int)spsId;
+        if (context.ActiveSpsId >= 0 || context.SeqParameterSets[spsId] is null)
+            return;
+
+        context.ActiveSpsId = (int)spsId;
+        context.MetadataDirty = true;
+    }
+
+    // SEI 1 - pic_timing (ITU-T H.264 Annex D.1.2)
+    private static void ParseSeiPicTiming(ReadOnlySpan<byte> payload, ExtendedDataSet context)
+    {
+        SeqParameterSet? sps = null;
+        if ((uint)context.LastBufferingPeriodSpsId < MaxSpsCount)
+            sps = context.SeqParameterSets[context.LastBufferingPeriodSpsId];
+        sps ??= context.GetActiveSps();
+
+        if (sps is null)
+            return;
+
+        var reader = new RbspBitReader(payload);
+        if (sps.Vui.CpbDpbDelaysPresentFlag)
+        {
+            var hrd = sps.Vui.NalHrd ?? sps.Vui.VclHrd;
+            if (hrd is null)
+                return;
+
+            var delayBits = hrd.CpbRemovalDelayLengthMinus1 + 1L + hrd.DpbOutputDelayLengthMinus1 + 1L;
+            if (!reader.TrySkipBits(delayBits))
+                return;
+        }
+
+        if (!sps.Vui.PicStructPresentFlag ||
+            !reader.TryReadBits(4, out var picStruct) ||
+            picStruct > 8 ||
+            context.PicStruct == (byte)picStruct)
+        {
+            return;
+        }
+
+        context.PicStruct = (byte)picStruct;
+        context.MetadataDirty = true;
+    }
+
+    // SEI 5 - user_data_unregistered (ITU-T H.264 Annex D.1.6)
+    private static void ParseSeiUserDataUnregistered(ReadOnlySpan<byte> payload, ExtendedDataSet context)
+    {
+        if (payload.Length <= 16 || !string.IsNullOrEmpty(context.EncoderInfo))
+            return;
+
+        var uuid = payload[..16];
+        var userData = payload[16..];
+
+        var isX264Uuid = uuid.SequenceEqual(X264SeiUuid);
+        if (!isX264Uuid && !userData.StartsWith("x264"u8))
+            return;
+
+        var end = Math.Min(userData.Length, MaxEncoderInfoLength);
+        while (end > 0 && userData[end - 1] is 0x00 or 0x80)
+            end--;
+
+        if (end <= 0)
+            return;
+
+        context.IsX264 = true;
+        context.EncoderInfo = Encoding.UTF8.GetString(userData[..end]);
+    }
+
+    // SEI 6 - recovery_point (ITU-T H.264 Annex D.1.7)
+    private static void ParseSeiRecoveryPoint(ReadOnlySpan<byte> payload, ExtendedDataSet context)
+    {
+        var reader = new RbspBitReader(payload);
+        if (reader.TrySkipUe() && reader.TrySkipBits(4))
+        {
+            context.HasOpenGopRecoveryPoints = true;
+        }
+    }
+
+    // SEI 45 - frame_packing_arrangement (ITU-T H.264 Annex D.1.25)
+    private static void ParseSeiFramePackingArrangement(ReadOnlySpan<byte> payload, ExtendedDataSet context)
+    {
+        var reader = new RbspBitReader(payload);
+        if (!reader.TrySkipUe() || // frame_packing_arrangement_id
+            !reader.TryReadBit(out var cancelFlag) ||
+            cancelFlag ||
+            !reader.TryReadBits(7, out var arrangementType))
+        {
+            return;
+        }
+
+        context.FramePackingArrangementType = (byte)arrangementType;
+    }
+
+    private static void FinalizeScanState(TSVideoStream stream, ExtendedDataSet context)
+    {
+        stream.IsVBR = true;
+
+        var activeSps = context.GetActiveSps();
+        if (activeSps is null)
+            return;
+
+        if (context.MetadataDirty || string.IsNullOrEmpty(stream.EncodingProfile))
+        {
+            ApplyStreamMetadata(stream, context, activeSps);
+            context.MetadataDirty = false;
+        }
+
+        if (!stream.IsInitialized)
+        {
+            stream.IsInitialized = true;
+        }
+    }
+
+    private static void ApplyStreamMetadata(TSVideoStream stream, ExtendedDataSet context, SeqParameterSet sps)
+    {
+        if (stream.Width == 0 && sps.CroppedWidth is > 0 and <= int.MaxValue)
+            stream.Width = (int)sps.CroppedWidth;
+
+        if (stream.Height == 0 && sps.CroppedHeight is > 0 and <= int.MaxValue)
+        {
+            stream.Height = (int)sps.CroppedHeight;
+            stream.IsInterlaced = !sps.FrameMbsOnlyFlag ||
+                                  context.FieldPicturesSeen ||
+                                  context.PicStruct is 1 or 2 or 3 or 4;
+        }
+
+        // H.264 Annex E Eq. E-2 & Table D-1: VUI time_scale counts field/clock ticks (2 ticks per frame).
+        if ((stream.FrameRateEnumerator == 0 || stream.FrameRateDenominator == 0) &&
+            sps.Vui is { TimingInfoPresentFlag: true, NumUnitsInTick: > 0, TimeScale: > 0 })
+        {
+            var numerator = (ulong)sps.Vui.TimeScale;
+            var denominator = sps.Vui.NumUnitsInTick * 2UL;
+            var gcd = GreatestCommonDivisor(numerator, denominator);
+            if (gcd > 1)
+            {
+                numerator /= gcd;
+                denominator /= gcd;
+            }
+
+            if (numerator is > 0 and <= int.MaxValue && denominator is > 0 and <= int.MaxValue)
+            {
+                stream.FrameRateEnumerator = (int)numerator;
+                stream.FrameRateDenominator = (int)denominator;
+            }
+        }
+
+        if (stream.AspectRatio == TSAspectRatio.Unknown && sps is { CroppedWidth: > 0, CroppedHeight: > 0 })
+        {
+            var (sarW, sarH) = ResolveSampleAspectRatio(sps.Vui);
+            var dar = (double)sps.CroppedWidth * sarW / ((double)sps.CroppedHeight * sarH);
+            if (Math.Abs(dar - 16.0 / 9.0) < 0.06)
+                stream.AspectRatio = TSAspectRatio.ASPECT_16_9;
+            else if (Math.Abs(dar - 4.0 / 3.0) < 0.06)
+                stream.AspectRatio = TSAspectRatio.ASPECT_4_3;
+            else if (Math.Abs(dar - 2.21) < 0.06)
+                stream.AspectRatio = TSAspectRatio.ASPECT_2_21;
+        }
+
+        stream.EncodingProfile = FormatEncodingProfile(sps.ProfileIdc, sps.Constraints, sps.LevelIdc);
+    }
+
+    private static string FormatEncodingProfile(byte profileIdc, ConstraintFlags constraints, byte levelIdc)
+    {
+        var profile = profileIdc switch
+        {
+            44 => "CAVLC 4:4:4 Intra Profile",
+            66 => constraints.Set1 ? "Constrained Baseline Profile" : "Baseline Profile",
+            77 => "Main Profile",
+            83 => constraints.Set5 ? "Scalable Constrained Baseline Profile" : "Scalable Baseline Profile",
+            86 => constraints.Set3
+                ? "Scalable High Intra Profile"
+                : constraints.Set5
+                    ? "Scalable Constrained High Profile"
+                    : "Scalable High Profile",
+            88 => "Extended Profile",
+            100 => constraints.Set3 ? "High Intra Profile" : "High Profile",
+            110 => constraints.Set3 ? "High 10 Intra Profile" : "High 10 Profile",
+            118 => "Multiview High Profile",
+            122 => constraints.Set3 ? "High 4:2:2 Intra Profile" : "High 4:2:2 Profile",
+            128 => "Stereo High Profile",
+            134 => "MFC High Profile",
+            135 => "MFC Depth High Profile",
+            138 => "Multiview Depth High Profile",
+            139 => "Enhanced Multiview Depth High Profile",
+            144 => "High 4:4:4 Profile",
+            244 => constraints.Set3 ? "High 4:4:4 Intra Profile" : "High 4:4:4 Predictive Profile",
+            _ => "Unknown Profile"
+        };
+
+        if (levelIdc == 0)
+            return profile;
+
+        // ITU-T H.264 Annex A / 7.4.2.1.1:
+        // Level 1b is signaled by (level_idc == 11 && constraint_set3_flag == 1) ONLY for profiles 66, 77, 88,
+        // and by level_idc == 9 for High / FRExt profiles (where constraint_set3_flag == 1 means Intra profile).
+        var isLevel1B = levelIdc == 9 ||
+                        (levelIdc == 11 && constraints.Set3 && profileIdc is 66 or 77 or 88);
+
+        var level = isLevel1B
+            ? "1b"
+            : string.Create(CultureInfo.InvariantCulture, $"{levelIdc / 10}.{levelIdc % 10}");
+
+        return $"{profile} {level}";
+    }
+
+    // ITU-T H.264 Table E-1: Meaning of sample aspect ratio indicator (aspect_ratio_idc)
+    private static (uint SarWidth, uint SarHeight) ResolveSampleAspectRatio(VuiParameters vui)
+    {
+        if (!vui.AspectRatioInfoPresentFlag)
+            return (1U, 1U);
+
+        return vui.AspectRatioIdc switch
+        {
+            1 => (1U, 1U),
+            2 => (12U, 11U),
+            3 => (10U, 11U),
+            4 => (16U, 11U),
+            5 => (40U, 33U),
+            6 => (24U, 11U),
+            7 => (20U, 11U),
+            8 => (32U, 11U),
+            9 => (80U, 33U),
+            10 => (18U, 11U),
+            11 => (15U, 11U),
+            12 => (64U, 33U),
+            13 => (160U, 99U),
+            14 => (4U, 3U),
+            15 => (3U, 2U),
+            16 => (2U, 1U),
+            ExtendedSarIdc when vui is { SarWidth: > 0, SarHeight: > 0 } => (vui.SarWidth, vui.SarHeight),
+            _ => (1U, 1U)
+        };
+    }
+
+    private static ulong GreatestCommonDivisor(ulong a, ulong b)
+    {
+        while (b != 0)
+        {
+            var remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+
+        return a;
     }
 }

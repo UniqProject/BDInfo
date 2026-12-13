@@ -735,14 +735,18 @@ public class TSPlaylistFile
                 {
                     var videoStream = (TSVideoStream)stream;
                     var clipVideoStream = (TSVideoStream)clipStream;
-                    if (clipVideoStream.StreamType == TSStreamType.HEVC_VIDEO)
+                    switch (clipVideoStream.StreamType)
                     {
-                        TSCodecHEVC.SyncToPlaylistStream(clipVideoStream, videoStream);
-                    }
-                    else
-                    {
-                        videoStream.EncodingProfile = clipVideoStream.EncodingProfile;
-                        videoStream.ExtendedData = clipVideoStream.ExtendedData;
+                        case TSStreamType.HEVC_VIDEO:
+                            TSCodecHEVC.SyncToPlaylistStream(clipVideoStream, videoStream);
+                            break;
+                        case TSStreamType.AVC_VIDEO:
+                            TSCodecAVC.SyncToPlaylistStream(clipVideoStream, videoStream);
+                            break;
+                        default:
+                            videoStream.EncodingProfile = clipVideoStream.EncodingProfile;
+                            videoStream.ExtendedData = clipVideoStream.ExtendedData;
+                            break;
                     }
                 }
                 else if (stream.IsAudioStream &&

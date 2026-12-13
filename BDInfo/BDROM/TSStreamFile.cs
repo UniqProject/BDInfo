@@ -225,6 +225,7 @@ public class TSStreamFile
             case TSStreamType.AVC_VIDEO:
                 TSCodecAVC.Scan(
                     (TSVideoStream)stream, buffer, ref streamState.StreamTag);
+                SyncAvcMetadata((TSVideoStream)stream);
                 break;
 
             case TSStreamType.MVC_VIDEO:
@@ -1473,6 +1474,7 @@ public class TSStreamFile
                 UpdateStreamBitrates(stream.PID, ptsLast, ptsDiff);
             }
 
+            SyncAvcMetadata();
             SyncHevcMetadata();
         }
         catch (ThreadInterruptedException)
@@ -1546,6 +1548,54 @@ public class TSStreamFile
         if (!StreamDiagnostics.ContainsKey(streamPID))
         {
             StreamDiagnostics[streamPID] = new List<TSStreamDiagnostics>();
+        }
+    }
+
+    private void SyncAvcMetadata(TSVideoStream singleStream = null)
+    {
+        if (_playlists == null)
+        {
+            return;
+        }
+
+        if (singleStream != null)
+        {
+            SyncAvcStreamToPlaylists(singleStream);
+            return;
+        }
+
+        foreach (var stream in Streams.Values)
+        {
+            if (stream is TSVideoStream { StreamType: TSStreamType.AVC_VIDEO } clipVideo)
+            {
+                SyncAvcStreamToPlaylists(clipVideo);
+            }
+        }
+    }
+
+    private void SyncAvcStreamToPlaylists(TSVideoStream clipVideo)
+    {
+        foreach (var playlist in _playlists)
+        {
+            if (playlist == null)
+            {
+                continue;
+            }
+
+            if (playlist.Streams.TryGetValue(clipVideo.PID, out var playlistStream) &&
+                playlistStream is TSVideoStream playlistVideo)
+            {
+                TSCodecAVC.SyncToPlaylistStream(clipVideo, playlistVideo);
+            }
+
+            foreach (var angleDict in playlist.AngleStreams)
+            {
+                if (angleDict.TryGetValue(clipVideo.PID, out var angleStream) &&
+                    angleStream is TSVideoStream angleVideo)
+                {
+                    TSCodecAVC.SyncToPlaylistStream(clipVideo, angleVideo);
+                }
+            }
         }
     }
 
