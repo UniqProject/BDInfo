@@ -22,6 +22,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Text;
 
 namespace BDInfoLib.BDROM;
 
@@ -45,7 +46,9 @@ public static class TSCodecHEVC
     private const int SliceHeaderMaxBytes = 64;
     private const int MaxInitPesPackets = 64;
     private const int MaxLeaderMetadataFrames = 300;
+    private const int MaxEncoderInfoLength = 2048;
 
+    private const byte UnknownPicStruct = 0xFF;
     private const byte UnspecifiedTransferCharacteristic = 2;
     private const byte TransferCharacteristicPq = 16;
     private const byte TransferCharacteristicHlg = 18;
@@ -66,6 +69,13 @@ public static class TSCodecHEVC
     private const uint ItuTt35ProviderOrientedDolbyVision = 0x00000800;
 
     private static ReadOnlySpan<byte> DoviFormatIdentifier => "DOVI"u8;
+
+    // x265 user_data_unregistered UUID: 2ca2de09-b517-47db-bb55-a4fe7fc2fc4e
+    private static ReadOnlySpan<byte> X265SeiUuid =>
+    [
+        0x2C, 0xA2, 0xDE, 0x09, 0xB5, 0x17, 0x47, 0xDB,
+        0xBB, 0x55, 0xA4, 0xFE, 0x7F, 0xC2, 0xFC, 0x4E
+    ];
 
     private enum HevcNalUnitType : byte
     {
@@ -90,6 +100,7 @@ public static class TSCodecHEVC
         BUFFERING_PERIOD = 0,
         PIC_TIMING = 1,
         USER_DATA_REGISTERED_ITU_T_T35 = 4,
+        USER_DATA_UNREGISTERED = 5,
         RECOVERY_POINT = 6,
         ACTIVE_PARAMETER_SETS = 129,
         MASTERING_DISPLAY_COLOUR_VOLUME = 137,
@@ -126,7 +137,11 @@ public static class TSCodecHEVC
         IReadOnlyList<HrdSchedSelEntry> SchedSel);
 
     internal sealed record HrdCommonParameters(
+        bool NalHrdParametersPresentFlag,
+        bool VclHrdParametersPresentFlag,
         bool SubPicHrdParamsPresentFlag,
+        byte BitRateScale,
+        byte CpbSizeScale,
         byte DuCpbRemovalDelayIncrementLengthMinus1,
         byte DpbOutputDelayDuLengthMinus1,
         byte InitialCpbRemovalDelayLengthMinus1,
@@ -139,6 +154,8 @@ public static class TSCodecHEVC
         HrdCommonParameters? HrdCommon,
         uint NumUnitsInTick,
         uint TimeScale,
+        uint NumTicksPocDiffOneMinus1,
+        uint ElementalDurationInTcMinus1,
         ushort SarWidth,
         ushort SarHeight,
         byte AspectRatioIdc,
@@ -149,9 +166,12 @@ public static class TSCodecHEVC
         byte MatrixCoefficients,
         bool AspectRatioInfoPresentFlag,
         bool VideoSignalTypePresentFlag,
+        bool FieldSeqFlag,
         bool FrameFieldInfoPresentFlag,
         bool ColourDescriptionPresentFlag,
-        bool TimingInfoPresentFlag)
+        bool TimingInfoPresentFlag,
+        bool PocProportionalToTimingFlag,
+        bool HasFixedElementalDuration)
     {
         internal static VuiParameters Default { get; } = new(
             NalHrd: null,
@@ -159,6 +179,8 @@ public static class TSCodecHEVC
             HrdCommon: null,
             NumUnitsInTick: 0,
             TimeScale: 0,
+            NumTicksPocDiffOneMinus1: 0,
+            ElementalDurationInTcMinus1: 0,
             SarWidth: 0,
             SarHeight: 0,
             AspectRatioIdc: 0,
@@ -169,9 +191,12 @@ public static class TSCodecHEVC
             MatrixCoefficients: 2,
             AspectRatioInfoPresentFlag: false,
             VideoSignalTypePresentFlag: false,
+            FieldSeqFlag: false,
             FrameFieldInfoPresentFlag: false,
             ColourDescriptionPresentFlag: false,
-            TimingInfoPresentFlag: false);
+            TimingInfoPresentFlag: false,
+            PocProportionalToTimingFlag: false,
+            HasFixedElementalDuration: false);
     }
 
     internal readonly record struct ProfileTierLevelInfo(
@@ -187,7 +212,14 @@ public static class TSCodecHEVC
     internal sealed record VideoParameterSet(
         byte VpsId,
         byte VpsMaxSubLayersMinus1,
-        ushort NumLayerSetsMinus1);
+        ushort NumLayerSetsMinus1,
+        bool TimingInfoPresentFlag = false,
+        uint NumUnitsInTick = 0,
+        uint TimeScale = 0,
+        bool PocProportionalToTimingFlag = false,
+        uint NumTicksPocDiffOneMinus1 = 0,
+        bool HasFixedElementalDuration = false,
+        uint ElementalDurationInTcMinus1 = 0);
 
     internal sealed record SeqParameterSet(
         byte SpsId,
@@ -208,7 +240,8 @@ public static class TSCodecHEVC
     {
         internal bool NalHrdBpPresentFlag => Vui.NalHrd is not null;
         internal bool VclHrdBpPresentFlag => Vui.VclHrd is not null;
-        internal bool CpbDpbDelaysPresentFlag => Vui.HrdCommon is not null;
+        internal bool CpbDpbDelaysPresentFlag =>
+            Vui.HrdCommon is { NalHrdParametersPresentFlag: true } or { VclHrdParametersPresentFlag: true };
         internal byte ChromaArrayType => SeparateColourPlaneFlag ? (byte)0 : ChromaFormatIdc;
 
         internal uint CroppedWidth
@@ -282,11 +315,25 @@ public static class TSCodecHEVC
 
         internal bool IsHdr10Plus { get; set; }
         internal bool IsDolbyVision { get; set; }
+        internal bool HasTrustedDoviSignaling { get; set; }
         internal bool HasDolbyVisionEnhancementLayer { get; set; }
+        internal bool SawCandidateEnhancementNal { get; set; }
         internal DolbyVisionElType DolbyVisionElType { get; set; }
         internal byte DolbyVisionProfile { get; set; }
         internal byte DolbyVisionLevel { get; set; }
         internal byte DolbyVisionBlCompatibilityId { get; set; }
+
+        internal byte PicStruct { get; set; } = UnknownPicStruct;
+        internal byte SourceScanType { get; set; } = 0xFF;
+        internal bool DuplicateFlag { get; set; }
+
+        internal bool HasOpenGopRecoveryPoints { get; set; }
+        internal int LastRecoveryPocCnt { get; set; }
+        internal bool RecoveryExactMatchFlag { get; set; }
+        internal bool RecoveryBrokenLinkFlag { get; set; }
+
+        internal bool IsX265 { get; set; }
+        internal string EncoderInfo { get; set; } = string.Empty;
 
         internal int PesPacketsScanned { get; set; }
         internal int PicturesSeen { get; set; }
@@ -538,6 +585,32 @@ public static class TSCodecHEVC
             changed = true;
         }
 
+        if (dstCtx.PicStruct == UnknownPicStruct && srcCtx.PicStruct != UnknownPicStruct)
+        {
+            dstCtx.PicStruct = srcCtx.PicStruct;
+            dstCtx.SourceScanType = srcCtx.SourceScanType;
+            dstCtx.DuplicateFlag = srcCtx.DuplicateFlag;
+            changed = true;
+        }
+
+        if (!dstCtx.HasOpenGopRecoveryPoints && srcCtx.HasOpenGopRecoveryPoints)
+        {
+            dstCtx.HasOpenGopRecoveryPoints = true;
+            dstCtx.LastRecoveryPocCnt = srcCtx.LastRecoveryPocCnt;
+            dstCtx.RecoveryExactMatchFlag = srcCtx.RecoveryExactMatchFlag;
+            dstCtx.RecoveryBrokenLinkFlag = srcCtx.RecoveryBrokenLinkFlag;
+        }
+
+        if (!dstCtx.IsX265 && srcCtx.IsX265)
+        {
+            dstCtx.IsX265 = true;
+        }
+
+        if (string.IsNullOrEmpty(dstCtx.EncoderInfo) && !string.IsNullOrEmpty(srcCtx.EncoderInfo))
+        {
+            dstCtx.EncoderInfo = srcCtx.EncoderInfo;
+        }
+
         if (changed && dstCtx.GetActiveSps() is { } dstSps)
         {
             ApplyStreamMetadata(target, dstCtx, dstSps);
@@ -554,8 +627,6 @@ public static class TSCodecHEVC
         bool isFullScan,
         bool isEndOfStream = false)
     {
-        _ = isFullScan;
-
         if (stream is null || buffer is null)
             return;
 
@@ -581,7 +652,7 @@ public static class TSCodecHEVC
         var totalBytes = (int)availableLong;
         context.PesPacketsScanned++;
 
-        if (stream.IsInitialized && context.FirstAccessUnitCompleted)
+        if (!isFullScan && stream.IsInitialized && context.FirstAccessUnitCompleted)
         {
             ScanSliceTagFast(stream, buffer, totalBytes, context, ref tag);
             return;
@@ -593,7 +664,13 @@ public static class TSCodecHEVC
             var bytesRead = buffer.Read(rented.AsSpan(0, totalBytes));
             if (bytesRead > 4)
             {
-                ScanNalStream(stream, context, rented.AsSpan(0, bytesRead), sliceOnly: false, ref tag);
+                ScanNalStream(
+                    stream,
+                    context,
+                    rented.AsSpan(0, bytesRead),
+                    sliceOnly: false,
+                    countPictures: !stream.IsInitialized,
+                    ref tag);
             }
         }
         finally
@@ -601,7 +678,10 @@ public static class TSCodecHEVC
             ArrayPool<byte>.Shared.Return(rented);
         }
 
-        FinalizeScanState(stream, context, isEndOfStream);
+        if (context.MetadataDirty || !stream.IsInitialized)
+        {
+            FinalizeScanState(stream, context, isEndOfStream);
+        }
     }
 
     private static void ScanSliceTagFast(
@@ -711,7 +791,7 @@ public static class TSCodecHEVC
                     or HevcNalUnitType.SUFFIX_SEI_NUT)
                 {
                     string? ignoredTag = null;
-                    ProcessNalUnit(stream, context, nalSpan, sliceOnly: false, depth: 0, ref ignoredTag);
+                    ProcessNalUnit(stream, context, nalSpan, sliceOnly: false, depth: 0, countPictures: false, ref ignoredTag);
                 }
             }
         }
@@ -745,7 +825,7 @@ public static class TSCodecHEVC
                     return true;
 
                 string? ignoredParamTag = null;
-                ProcessNalUnit(stream, context, nalSpan, sliceOnly: false, depth: 0, ref ignoredParamTag);
+                ProcessNalUnit(stream, context, nalSpan, sliceOnly: false, depth: 0, countPictures: false, ref ignoredParamTag);
                 continue;
             }
 
@@ -759,7 +839,7 @@ public static class TSCodecHEVC
                     return true;
 
                 string? ignoredMetaTag = null;
-                ProcessNalUnit(stream, context, nalSpan, sliceOnly: false, depth: 0, ref ignoredMetaTag);
+                ProcessNalUnit(stream, context, nalSpan, sliceOnly: false, depth: 0, countPictures: false, ref ignoredMetaTag);
                 continue;
             }
 
@@ -790,12 +870,13 @@ public static class TSCodecHEVC
         ExtendedDataSet context,
         ReadOnlySpan<byte> data,
         bool sliceOnly,
+        bool countPictures,
         ref string? tag)
     {
         var searchOffset = 0;
         while (TSH26XCommon.TryReadNextAnnexBNal(data, ref searchOffset, minNalBytes: 2, out var nalSpan, out _))
         {
-            ProcessNalUnit(stream, context, nalSpan, sliceOnly, depth: 0, ref tag);
+            ProcessNalUnit(stream, context, nalSpan, sliceOnly, depth: 0, countPictures, ref tag);
 
             if (sliceOnly && tag is not null)
                 return;
@@ -808,6 +889,7 @@ public static class TSCodecHEVC
         ReadOnlySpan<byte> nalSpan,
         bool sliceOnly,
         int depth,
+        bool countPictures,
         ref string? tag)
     {
         if (nalSpan.Length < 2)
@@ -823,9 +905,9 @@ public static class TSCodecHEVC
 
         if (IsVclSliceNal(nalType))
         {
-            if (depth == 0)
+            if (depth == 0 && (tag is null || countPictures || !context.HasConfirmedActiveSps))
             {
-                var sliceTag = ParseSliceSegmentHeader(context, rawPayload, nalType, countPicture: true);
+                var sliceTag = ParseSliceSegmentHeader(context, rawPayload, nalType, countPicture: countPictures);
                 if (tag is null && sliceTag is not null)
                     tag = sliceTag;
             }
@@ -897,6 +979,7 @@ public static class TSCodecHEVC
                 val.Length >= 4 &&
                 val.AsSpan(0, 4).SequenceEqual(DoviFormatIdentifier))
             {
+                context.HasTrustedDoviSignaling = true;
                 if (!context.IsDolbyVision)
                 {
                     context.IsDolbyVision = true;
@@ -929,6 +1012,7 @@ public static class TSCodecHEVC
 
                 if (rpuPresent || elPresent || dvProfile > 0)
                 {
+                    context.HasTrustedDoviSignaling = true;
                     context.IsDolbyVision = true;
                     if (elPresent)
                         context.HasDolbyVisionEnhancementLayer = true;
@@ -950,58 +1034,151 @@ public static class TSCodecHEVC
         ReadOnlySpan<byte> rawPayload,
         int depth)
     {
-        if (!context.IsDolbyVision || !context.HasDolbyVisionEnhancementLayer)
-        {
-            context.IsDolbyVision = true;
-            context.HasDolbyVisionEnhancementLayer = true;
-            context.MetadataDirty = true;
-        }
-
-        // Prevent nested UNSPEC63 recursion beyond a single encapsulation layer.
-        if (depth > 0 || rawPayload.Length < 2)
+        // Prevent nested UNSPEC63 recursion beyond a single encapsulation layer and reject header-only NALs.
+        if (depth > 0 || rawPayload.Length < 3)
             return;
 
         // Single-track dual-layer UNSPEC63 wraps an inner EL HEVC NAL unit (optionally prefixed by a start code).
         var inner = rawPayload switch
         {
-            [0x00, 0x00, 0x01, ..] when rawPayload.Length >= 5 => rawPayload[3..],
-            [0x00, 0x00, 0x00, 0x01, ..] when rawPayload.Length >= 6 => rawPayload[4..],
+            [0x00, 0x00, 0x01, ..] when rawPayload.Length >= 6 => rawPayload[3..],
+            [0x00, 0x00, 0x00, 0x01, ..] when rawPayload.Length >= 7 => rawPayload[4..],
             _ => rawPayload
         };
 
-        string? ignoredElTag = null;
-        ProcessNalUnit(stream, context, inner, sliceOnly: false, depth: depth + 1, ref ignoredElTag);
+        if (inner.Length < 3 || (inner[0] & 0x80) != 0 || (inner[1] & 0x07) == 0)
+            return;
+
+        var innerType = (HevcNalUnitType)((inner[0] >> 1) & 0x3F);
+        var innerPayload = inner[2..];
+
+        switch (innerType)
+        {
+            case HevcNalUnitType.DOLBY_VISION_RPU:
+            {
+                TSH26XCommon.ParseWithRbsp(innerPayload, context, stream.PID, ParseDolbyVisionRpu);
+                if (context.IsDolbyVision && !context.HasDolbyVisionEnhancementLayer)
+                {
+                    context.HasDolbyVisionEnhancementLayer = true;
+                    context.MetadataDirty = true;
+                }
+                return;
+            }
+
+            case HevcNalUnitType.VPS_NUT:
+            case HevcNalUnitType.SPS_NUT:
+            case HevcNalUnitType.PPS_NUT:
+            {
+                var scratch = new ExtendedDataSet();
+                switch (innerType)
+                {
+                    case HevcNalUnitType.VPS_NUT:
+                        TSH26XCommon.ParseWithRbsp(innerPayload, scratch, ParseVideoParameterSet);
+                        if (!Array.Exists(scratch.VideoParamSets, static v => v is not null))
+                            return;
+                        break;
+
+                    case HevcNalUnitType.SPS_NUT:
+                        TSH26XCommon.ParseWithRbsp(innerPayload, scratch, ParseSeqParameterSet);
+                        if (!Array.Exists(scratch.SeqParameterSets, static s => s is not null))
+                            return;
+                        break;
+
+                    case HevcNalUnitType.PPS_NUT:
+                        TSH26XCommon.ParseWithRbsp(innerPayload, scratch, ParsePicParameterSet);
+                        if (!Array.Exists(scratch.PicParameterSets, static p => p is not null))
+                            return;
+                        break;
+                }
+
+                if (!context.IsDolbyVision || !context.HasDolbyVisionEnhancementLayer)
+                {
+                    context.IsDolbyVision = true;
+                    context.HasDolbyVisionEnhancementLayer = true;
+                    context.MetadataDirty = true;
+                }
+                return;
+            }
+
+            case HevcNalUnitType.PREFIX_SEI_NUT:
+            case HevcNalUnitType.SUFFIX_SEI_NUT:
+            {
+                string? ignoredElTag = null;
+                ProcessNalUnit(stream, context, inner, sliceOnly: false, depth: depth + 1, countPictures: false, ref ignoredElTag);
+                if (context.IsDolbyVision || context.HasTrustedDoviSignaling)
+                {
+                    if (!context.IsDolbyVision || !context.HasDolbyVisionEnhancementLayer)
+                    {
+                        context.IsDolbyVision = true;
+                        context.HasDolbyVisionEnhancementLayer = true;
+                        context.MetadataDirty = true;
+                    }
+                }
+                else
+                {
+                    context.SawCandidateEnhancementNal = true;
+                }
+                return;
+            }
+
+            default:
+            {
+                if (!IsVclSliceNal(innerType) && innerType != HevcNalUnitType.AUD_NUT)
+                    return;
+
+                if (context.IsDolbyVision || context.HasTrustedDoviSignaling)
+                {
+                    if (!context.IsDolbyVision || !context.HasDolbyVisionEnhancementLayer)
+                    {
+                        context.IsDolbyVision = true;
+                        context.HasDolbyVisionEnhancementLayer = true;
+                        context.MetadataDirty = true;
+                    }
+                }
+                else
+                {
+                    context.SawCandidateEnhancementNal = true;
+                }
+                return;
+            }
+        }
     }
 
     private static void ParseDolbyVisionRpu(ReadOnlySpan<byte> rbsp, ExtendedDataSet context, ushort streamPid)
     {
-        // Mandatory Dolby Vision RPU prefix byte 0x19 (25) + at least 3 bytes for rpu_data_header.
-        if (rbsp.Length < 4 || rbsp[0] != DolbyVisionRpuNalPrefix)
+        // Mandatory Dolby Vision RPU prefix byte 0x19 (25), header, 32-bit CRC, and RBSP trailing stop bit.
+        if (rbsp.Length < 10 || rbsp[0] != DolbyVisionRpuNalPrefix)
             return;
 
         var reader = new RbspBitReader(rbsp[1..]);
-        if (!reader.TryReadBits(6, out var rpuType) || rpuType != DolbyVisionStandardRpuType)
-            return;
-
-        if (!context.IsDolbyVision)
-        {
-            context.IsDolbyVision = true;
-            context.MetadataDirty = true;
-        }
-
-        if (!reader.TryReadBits(11, out var rpuFormat) ||
+        if (!reader.HasValidStopBit ||
+            !reader.TryReadBits(6, out var rpuType) ||
+            rpuType != DolbyVisionStandardRpuType ||
+            !reader.TryReadBits(11, out var rpuFormat) ||
             !reader.TryReadBits(4, out var vdrRpuProfile) ||
+            vdrRpuProfile > 2 ||
             !reader.TryReadBits(4, out var vdrRpuLevel) ||
             !reader.TryReadBit(out var vdrSeqInfoPresent))
         {
             return;
         }
 
-        if (context.DolbyVisionLevel == 0 && vdrRpuLevel > 0)
-            context.DolbyVisionLevel = (byte)vdrRpuLevel;
-
         if (!vdrSeqInfoPresent)
+        {
+            // Frames without vdr_seq_info must reuse a previous frame's sequence info and retain trailing CRC32.
+            if (!reader.TryReadBit(out _) || // vdr_dm_metadata_present_flag
+                !reader.TryReadBit(out var usePrevVdrRpu) ||
+                !usePrevVdrRpu ||
+                reader.BitOffset + 32 > reader.RbspPayloadBits ||
+                (!context.IsDolbyVision && !context.HasTrustedDoviSignaling))
+            {
+                return;
+            }
+
+            if (context.DolbyVisionLevel == 0 && vdrRpuLevel > 0)
+                context.DolbyVisionLevel = (byte)vdrRpuLevel;
             return;
+        }
 
         if (!reader.TryReadBit(out _) || // chroma_resampling_explicit_filter_flag
             !reader.TryReadBits(2, out var coefDataType))
@@ -1056,6 +1233,25 @@ public static class TSCodecHEVC
             elBitDepth = elMinus8 + 8;
             vdrBitDepth = vdrMinus8 + 8;
         }
+
+        // At least the 32-bit rpu_data_crc32 must remain before rbsp_stop_one_bit.
+        if (reader.BitOffset + 32 > reader.RbspPayloadBits)
+            return;
+
+        if (!context.IsDolbyVision)
+        {
+            context.IsDolbyVision = true;
+            context.MetadataDirty = true;
+        }
+
+        if (context.SawCandidateEnhancementNal && !context.HasDolbyVisionEnhancementLayer)
+        {
+            context.HasDolbyVisionEnhancementLayer = true;
+            context.MetadataDirty = true;
+        }
+
+        if (context.DolbyVisionLevel == 0 && vdrRpuLevel > 0)
+            context.DolbyVisionLevel = (byte)vdrRpuLevel;
 
         var inferredProfile = InferDolbyVisionProfile(
             vdrRpuProfile,
@@ -1375,20 +1571,29 @@ public static class TSCodecHEVC
         if (!reader.TryReadBit(out var vpsTimingInfoPresent))
             return;
 
+        var vpsNumUnitsInTick = 0U;
+        var vpsTimeScale = 0U;
+        var vpsPocProportionalToTiming = false;
+        var vpsNumTicksPocDiffOneMinus1 = 0U;
+        var vpsHasFixedElementalDuration = false;
+        var vpsElementalDurationMinus1 = 0U;
+
         if (vpsTimingInfoPresent)
         {
-            if (!reader.TrySkipBits(64) || // vps_num_units_in_tick (32), vps_time_scale (32)
-                !reader.TryReadBit(out var vpsPocProportionalToTiming))
+            if (!reader.TryReadBits(32, out vpsNumUnitsInTick) ||
+                !reader.TryReadBits(32, out vpsTimeScale) ||
+                !reader.TryReadBit(out vpsPocProportionalToTiming))
             {
                 return;
             }
 
-            if (vpsPocProportionalToTiming && !reader.TrySkipUe()) // vps_num_ticks_poc_diff_one_minus1
+            if (vpsPocProportionalToTiming && !reader.TryReadUe(out vpsNumTicksPocDiffOneMinus1))
                 return;
 
             if (!reader.TryReadUe(out var vpsNumHrdParameters) || vpsNumHrdParameters > MaxHrdParameterSets)
                 return;
 
+            HrdCommonParameters? hrdCommon = null;
             for (var hrdPos = 0U; hrdPos < vpsNumHrdParameters; hrdPos++)
             {
                 if (!reader.TrySkipUe()) // hrd_layer_set_idx[i]
@@ -1398,7 +1603,6 @@ public static class TSCodecHEVC
                 if (hrdPos > 0 && !reader.TryReadBit(out cprmsPresentFlag))
                     return;
 
-                HrdCommonParameters? hrdCommon = null;
                 SubLayerHrdParameters? nalHrd = null;
                 SubLayerHrdParameters? vclHrd = null;
                 if (!TryParseHrdParameters(
@@ -1407,17 +1611,44 @@ public static class TSCodecHEVC
                         maxSubLayersMinus1,
                         ref hrdCommon,
                         ref nalHrd,
-                        ref vclHrd))
+                        ref vclHrd,
+                        out var fixedDuration,
+                        out var elemDurationMinus1))
                 {
                     return;
+                }
+
+                if (hrdPos == 0 && fixedDuration)
+                {
+                    vpsHasFixedElementalDuration = true;
+                    vpsElementalDurationMinus1 = elemDurationMinus1;
                 }
             }
         }
 
-        context.VideoParamSets[vpsId] = new VideoParameterSet(
+        if (!reader.TryReadBit(out var vpsExtensionFlag) ||
+            !reader.ValidateRbspTrailingBits(allowExtensionData: vpsExtensionFlag))
+        {
+            return;
+        }
+
+        var parsedVps = new VideoParameterSet(
             (byte)vpsId,
             (byte)maxSubLayersMinus1,
-            (ushort)vpsNumLayerSetsMinus1);
+            (ushort)vpsNumLayerSetsMinus1,
+            vpsTimingInfoPresent,
+            vpsNumUnitsInTick,
+            vpsTimeScale,
+            vpsPocProportionalToTiming,
+            vpsNumTicksPocDiffOneMinus1,
+            vpsHasFixedElementalDuration,
+            vpsElementalDurationMinus1);
+
+        if (context.VideoParamSets[vpsId] != parsedVps)
+        {
+            context.VideoParamSets[vpsId] = parsedVps;
+            context.MetadataDirty = true;
+        }
     }
 
     // NAL 33 - seq_parameter_set_rbsp (H.265 7.3.2.2.1)
@@ -1536,6 +1767,21 @@ public static class TSCodecHEVC
         if (vuiParametersPresentFlag && !TryParseVuiParameters(ref reader, maxSubLayersMinus1, out vui))
             return;
 
+        if (!reader.TryReadBit(out var spsExtensionPresentFlag))
+            return;
+
+        var allowSpsExtensionData = false;
+        if (spsExtensionPresentFlag)
+        {
+            if (!reader.TryReadBits(8, out var spsExtFlags))
+                return;
+
+            allowSpsExtensionData = spsExtFlags != 0;
+        }
+
+        if (!reader.ValidateRbspTrailingBits(allowExtensionData: allowSpsExtensionData))
+            return;
+
         var parsedSps = new SeqParameterSet(
             SpsId: (byte)spsId,
             VpsId: (byte)vpsId,
@@ -1639,10 +1885,23 @@ public static class TSCodecHEVC
 
         if (!reader.TrySkipBits(1) || // lists_modification_present_flag
             !reader.TrySkipUe() || // log2_parallel_merge_level_minus2
-            !reader.TrySkipBits(1)) // slice_segment_header_extension_present_flag
+            !reader.TrySkipBits(1) || // slice_segment_header_extension_present_flag
+            !reader.TryReadBit(out var ppsExtensionPresentFlag))
         {
             return;
         }
+
+        var allowPpsExtensionData = false;
+        if (ppsExtensionPresentFlag)
+        {
+            if (!reader.TryReadBits(8, out var ppsExtFlags))
+                return;
+
+            allowPpsExtensionData = ppsExtFlags != 0;
+        }
+
+        if (!reader.ValidateRbspTrailingBits(allowExtensionData: allowPpsExtensionData))
+            return;
 
         context.PicParameterSets[ppsId] = new PicParameterSet(
             PpsId: (byte)ppsId,
@@ -1662,13 +1921,14 @@ public static class TSCodecHEVC
     // NAL 39 & 40 - sei_rbsp (H.265 7.3.2.4 & Annex D)
     private static void ParseSei(ReadOnlySpan<byte> rbsp, ExtendedDataSet context)
     {
-        // Trim trailing RBSP stop bit byte (0x80) and any zero padding bytes.
+        // Validate and reserve trailing RBSP stop bit byte (0x80) plus any Annex B zero padding bytes.
         var effectiveEnd = rbsp.Length;
         while (effectiveEnd > 0 && rbsp[effectiveEnd - 1] == 0x00)
             effectiveEnd--;
-        if (effectiveEnd > 0 && rbsp[effectiveEnd - 1] == 0x80)
-            effectiveEnd--;
+        if (effectiveEnd <= 0 || rbsp[effectiveEnd - 1] != 0x80)
+            return;
 
+        effectiveEnd--;
         var seiData = rbsp[..effectiveEnd];
         var offset = 0;
 
@@ -1731,8 +1991,12 @@ public static class TSCodecHEVC
                 ParseSeiUserDataRegisteredItuTt35(msgPayload, context);
                 break;
 
+            case HevcSeiPayloadType.USER_DATA_UNREGISTERED:
+                ParseSeiUserDataUnregistered(msgPayload, context);
+                break;
+
             case HevcSeiPayloadType.RECOVERY_POINT:
-                ParseSeiRecoveryPoint(msgPayload);
+                ParseSeiRecoveryPoint(msgPayload, context);
                 break;
 
             case HevcSeiPayloadType.ACTIVE_PARAMETER_SETS:
@@ -1767,21 +2031,39 @@ public static class TSCodecHEVC
         }
     }
 
-    // SEI 1 - pic_timing
+    // SEI 1 - pic_timing (H.265 Annex D.2.3)
     private static void ParseSeiPicTiming(ReadOnlySpan<byte> msgPayload, ExtendedDataSet context)
     {
         var sps = (uint)context.LastBufferingPeriodSpsId < MaxSpsCount
             ? context.SeqParameterSets[context.LastBufferingPeriodSpsId]
-            : context.GetActiveSps();
+            : null;
+        sps ??= context.GetActiveSps();
 
         if (sps is null)
             return;
 
         var reader = new RbspBitReader(msgPayload);
-        if (sps.Vui.FrameFieldInfoPresentFlag ||
-            sps.ProfileTierLevel is { ProgressiveSourceFlag: true, InterlacedSourceFlag: true })
+        if (!sps.Vui.FrameFieldInfoPresentFlag &&
+            sps.ProfileTierLevel is not { ProgressiveSourceFlag: true, InterlacedSourceFlag: true })
         {
-            reader.TrySkipBits(7); // pic_struct (4), source_scan_type (2), duplicate_flag (1)
+            return;
+        }
+
+        if (!reader.TryReadBits(4, out var picStruct) ||
+            picStruct > 12 ||
+            !reader.TryReadBits(2, out var sourceScanType) ||
+            !reader.TryReadBit(out var duplicateFlag))
+        {
+            return;
+        }
+
+        var prevPicStruct = context.PicStruct;
+        context.PicStruct = (byte)picStruct;
+        context.SourceScanType = (byte)sourceScanType;
+        context.DuplicateFlag = duplicateFlag;
+        if (prevPicStruct != (byte)picStruct)
+        {
+            context.MetadataDirty = true;
         }
     }
 
@@ -1853,12 +2135,58 @@ public static class TSCodecHEVC
         }
     }
 
-    // SEI 6 - recovery_point
-    private static void ParseSeiRecoveryPoint(ReadOnlySpan<byte> msgPayload)
+    // SEI 5 - user_data_unregistered (H.265 Annex D.2.7)
+    private static void ParseSeiUserDataUnregistered(ReadOnlySpan<byte> msgPayload, ExtendedDataSet context)
+    {
+        if (msgPayload.Length <= 16 || !string.IsNullOrEmpty(context.EncoderInfo))
+            return;
+
+        var uuid = msgPayload[..16];
+        var userData = msgPayload[16..];
+
+        var end = Math.Min(userData.Length, MaxEncoderInfoLength);
+        while (end > 0 && userData[end - 1] == 0x00)
+            end--;
+
+        if (end <= 0)
+            return;
+
+        var trimmed = userData[..end];
+        var isX265 = uuid.SequenceEqual(X265SeiUuid) || trimmed.StartsWith("x265"u8);
+        if (!isX265 && (end < 4 || !IsPrintableAsciiText(trimmed)))
+            return;
+
+        if (isX265)
+            context.IsX265 = true;
+        context.EncoderInfo = Encoding.UTF8.GetString(trimmed);
+    }
+
+    private static bool IsPrintableAsciiText(ReadOnlySpan<byte> span)
+    {
+        foreach (var b in span)
+        {
+            if (b is (< 0x20 or > 0x7E) and not ((byte)'\t' or (byte)'\r' or (byte)'\n'))
+                return false;
+        }
+
+        return true;
+    }
+
+    // SEI 6 - recovery_point (H.265 Annex D.2.8)
+    private static void ParseSeiRecoveryPoint(ReadOnlySpan<byte> msgPayload, ExtendedDataSet context)
     {
         var reader = new RbspBitReader(msgPayload);
-        if (reader.TrySkipUe()) // recovery_poc_cnt
-            reader.TrySkipBits(2); // exact_match_flag, broken_link_flag
+        if (!reader.TryReadSe(out var recoveryPocCnt) ||
+            !reader.TryReadBit(out var exactMatchFlag) ||
+            !reader.TryReadBit(out var brokenLinkFlag))
+        {
+            return;
+        }
+
+        context.HasOpenGopRecoveryPoints = true;
+        context.LastRecoveryPocCnt = recoveryPocCnt;
+        context.RecoveryExactMatchFlag = exactMatchFlag;
+        context.RecoveryBrokenLinkFlag = brokenLinkFlag;
     }
 
     // SEI 129 - active_parameter_sets
@@ -2118,7 +2446,8 @@ public static class TSCodecHEVC
         if (chromaLocInfoPresentFlag && !reader.TrySkipUeMulti(2))
             return false;
 
-        if (!reader.TrySkipBits(2) || // neutral_chroma_indication_flag, field_seq_flag
+        if (!reader.TrySkipBits(1) || // neutral_chroma_indication_flag
+            !reader.TryReadBit(out var fieldSeqFlag) ||
             !reader.TryReadBit(out var frameFieldInfoPresentFlag) ||
             !reader.TryReadBit(out var defaultDisplayWindowFlag))
         {
@@ -2134,17 +2463,21 @@ public static class TSCodecHEVC
         HrdCommonParameters? hrdCommon = null;
         SubLayerHrdParameters? nalHrd = null;
         SubLayerHrdParameters? vclHrd = null;
+        var vuiPocProportionalToTimingFlag = false;
+        var vuiNumTicksPocDiffOneMinus1 = 0U;
+        var hasFixedElementalDuration = false;
+        var elementalDurationInTcMinus1 = 0U;
 
         if (timingInfoPresentFlag)
         {
             if (!reader.TryReadBits(32, out numUnitsInTick) ||
                 !reader.TryReadBits(32, out timeScale) ||
-                !reader.TryReadBit(out var vuiPocProportionalToTimingFlag))
+                !reader.TryReadBit(out vuiPocProportionalToTimingFlag))
             {
                 return false;
             }
 
-            if (vuiPocProportionalToTimingFlag && !reader.TrySkipUe())
+            if (vuiPocProportionalToTimingFlag && !reader.TryReadUe(out vuiNumTicksPocDiffOneMinus1))
                 return false;
 
             if (!reader.TryReadBit(out var hrdParametersPresentFlag))
@@ -2157,7 +2490,9 @@ public static class TSCodecHEVC
                     maxNumSubLayersMinus1,
                     ref hrdCommon,
                     ref nalHrd,
-                    ref vclHrd))
+                    ref vclHrd,
+                    out hasFixedElementalDuration,
+                    out elementalDurationInTcMinus1))
             {
                 return false;
             }
@@ -2178,6 +2513,8 @@ public static class TSCodecHEVC
             HrdCommon: hrdCommon,
             NumUnitsInTick: numUnitsInTick,
             TimeScale: timeScale,
+            NumTicksPocDiffOneMinus1: vuiNumTicksPocDiffOneMinus1,
+            ElementalDurationInTcMinus1: elementalDurationInTcMinus1,
             SarWidth: sarWidth,
             SarHeight: sarHeight,
             AspectRatioIdc: aspectRatioIdc,
@@ -2188,9 +2525,12 @@ public static class TSCodecHEVC
             MatrixCoefficients: matrixCoefficients,
             AspectRatioInfoPresentFlag: aspectRatioInfoPresentFlag,
             VideoSignalTypePresentFlag: videoSignalTypePresentFlag,
+            FieldSeqFlag: fieldSeqFlag,
             FrameFieldInfoPresentFlag: frameFieldInfoPresentFlag,
             ColourDescriptionPresentFlag: colourDescriptionPresentFlag,
-            TimingInfoPresentFlag: timingInfoPresentFlag);
+            TimingInfoPresentFlag: timingInfoPresentFlag,
+            PocProportionalToTimingFlag: vuiPocProportionalToTimingFlag,
+            HasFixedElementalDuration: hasFixedElementalDuration);
 
         return true;
     }
@@ -2243,7 +2583,7 @@ public static class TSCodecHEVC
             {
                 if (!reader.TryReadUe(out var numNegativePics) ||
                     !reader.TryReadUe(out var numPositivePics) ||
-                    numNegativePics + numPositivePics > MaxDpbSize)
+                    (ulong)numNegativePics + numPositivePics > MaxDpbSize)
                 {
                     return false;
                 }
@@ -2360,15 +2700,20 @@ public static class TSCodecHEVC
         uint maxNumSubLayersMinus1,
         ref HrdCommonParameters? hrdCommon,
         ref SubLayerHrdParameters? nalHrd,
-        ref SubLayerHrdParameters? vclHrd)
+        ref SubLayerHrdParameters? vclHrd,
+        out bool hasFixedElementalDuration,
+        out uint elementalDurationInTcMinus1)
     {
+        hasFixedElementalDuration = false;
+        elementalDurationInTcMinus1 = 0U;
+
         if (maxNumSubLayersMinus1 > MaxSubLayersMinus1)
             return false;
 
         byte bitRateScale = 0;
         byte cpbSizeScale = 0;
-        var nalHrdPresent = false;
-        var vclHrdPresent = false;
+        bool nalHrdPresent;
+        bool vclHrdPresent;
         var subPicHrdParamsPresent = false;
 
         if (commonInfPresentFlag)
@@ -2379,11 +2724,14 @@ public static class TSCodecHEVC
                 return false;
             }
 
+            byte duCpbRemovalDelayIncrementLengthMinus1 = 0;
+            byte dpbOutputDelayDuLengthMinus1 = 0;
+            byte initDelay = 0;
+            byte auDelay = 0;
+            byte dpbDelay = 0;
+
             if (nalHrdPresent || vclHrdPresent)
             {
-                byte duCpbRemovalDelayIncrementLengthMinus1 = 0;
-                byte dpbOutputDelayDuLengthMinus1 = 0;
-
                 if (!reader.TryReadBit(out subPicHrdParamsPresent))
                     return false;
 
@@ -2413,21 +2761,42 @@ public static class TSCodecHEVC
                 if (subPicHrdParamsPresent && !reader.TrySkipBits(4)) // cpb_size_du_scale
                     return false;
 
-                if (!reader.TryReadBits(5, out var initDelay) ||
-                    !reader.TryReadBits(5, out var auDelay) ||
-                    !reader.TryReadBits(5, out var dpbDelay))
+                if (!reader.TryReadBits(5, out var initDelayRaw) ||
+                    !reader.TryReadBits(5, out var auDelayRaw) ||
+                    !reader.TryReadBits(5, out var dpbDelayRaw))
                 {
                     return false;
                 }
 
-                hrdCommon = new HrdCommonParameters(
-                    subPicHrdParamsPresent,
-                    duCpbRemovalDelayIncrementLengthMinus1,
-                    dpbOutputDelayDuLengthMinus1,
-                    (byte)initDelay,
-                    (byte)auDelay,
-                    (byte)dpbDelay);
+                initDelay = (byte)initDelayRaw;
+                auDelay = (byte)auDelayRaw;
+                dpbDelay = (byte)dpbDelayRaw;
             }
+
+            hrdCommon = new HrdCommonParameters(
+                nalHrdPresent,
+                vclHrdPresent,
+                subPicHrdParamsPresent,
+                bitRateScale,
+                cpbSizeScale,
+                duCpbRemovalDelayIncrementLengthMinus1,
+                dpbOutputDelayDuLengthMinus1,
+                initDelay,
+                auDelay,
+                dpbDelay);
+        }
+        else
+        {
+            // H.265 E.3.2: When commonInfPresentFlag == 0, common HRD syntax elements are inherited
+            // from the immediately preceding hrd_parameters() syntax structure in the same VPS.
+            if (hrdCommon is null)
+                return false;
+
+            nalHrdPresent = hrdCommon.NalHrdParametersPresentFlag;
+            vclHrdPresent = hrdCommon.VclHrdParametersPresentFlag;
+            subPicHrdParamsPresent = hrdCommon.SubPicHrdParamsPresentFlag;
+            bitRateScale = hrdCommon.BitRateScale;
+            cpbSizeScale = hrdCommon.CpbSizeScale;
         }
 
         for (var subLayer = 0U; subLayer <= maxNumSubLayersMinus1; subLayer++)
@@ -2440,14 +2809,21 @@ public static class TSCodecHEVC
                 return false;
 
             var lowDelayHrdFlag = false;
+            var subLayerElemDurationMinus1 = 0U;
             if (fixedPicRateWithinCvsFlag)
             {
-                if (!reader.TrySkipUe()) // elemental_duration_in_tc_minus1
+                if (!reader.TryReadUe(out subLayerElemDurationMinus1)) // elemental_duration_in_tc_minus1
                     return false;
             }
             else if (!reader.TryReadBit(out lowDelayHrdFlag))
             {
                 return false;
+            }
+
+            if (subLayer == maxNumSubLayersMinus1)
+            {
+                hasFixedElementalDuration = fixedPicRateWithinCvsFlag;
+                elementalDurationInTcMinus1 = subLayerElemDurationMinus1;
             }
 
             var cpbCntMinus1 = 0U;
@@ -2563,23 +2939,28 @@ public static class TSCodecHEVC
             stream.HeightFromBitstream = true;
         }
 
+        var isFieldPicStruct = context.PicStruct is 1 or 2 or 9 or 10 or 11 or 12;
+        var isFieldCoded = sps.Vui.FieldSeqFlag || isFieldPicStruct;
+
         if (stream.VideoFormat == TSVideoFormat.Unknown || stream.IsInterlacedFromBitstream)
         {
-            stream.IsInterlaced = sps.ProfileTierLevel is { InterlacedSourceFlag: true, ProgressiveSourceFlag: false };
+            stream.IsInterlaced = isFieldCoded ||
+                                  sps.ProfileTierLevel is { InterlacedSourceFlag: true, ProgressiveSourceFlag: false };
             stream.IsInterlacedFromBitstream = true;
         }
 
         if (stream.FrameRateEnumerator == 0 || stream.FrameRateDenominator == 0 || stream.FrameRateFromBitstream)
         {
-            if (sps.Vui is { TimingInfoPresentFlag: true, NumUnitsInTick: > 0, TimeScale: > 0 } &&
-                sps.Vui.TimeScale <= int.MaxValue &&
-                sps.Vui.NumUnitsInTick <= int.MaxValue)
+            var timingApplied = false;
+            if (TryResolveHevcFrameRate(context, sps, out var fpsNum, out var fpsDen))
             {
-                stream.FrameRateEnumerator = (int)sps.Vui.TimeScale;
-                stream.FrameRateDenominator = (int)sps.Vui.NumUnitsInTick;
+                stream.FrameRateEnumerator = fpsNum;
+                stream.FrameRateDenominator = fpsDen;
                 stream.FrameRateFromBitstream = true;
+                timingApplied = true;
             }
-            else if (stream.FrameRateFromBitstream)
+
+            if (!timingApplied && stream.FrameRateFromBitstream)
             {
                 stream.FrameRateEnumerator = 0;
                 stream.FrameRateDenominator = 0;
@@ -2592,11 +2973,18 @@ public static class TSCodecHEVC
             var resolvedAspect = TSAspectRatio.Unknown;
             if (sps.CroppedWidth > 0 && sps.CroppedHeight > 0)
             {
-                var ratio = (double)sps.CroppedWidth / sps.CroppedHeight;
-                if (Math.Abs(ratio - 16.0 / 9.0) < 0.05)
+                var (sarW, sarH) = TSH26XCommon.ResolveSampleAspectRatio(
+                    sps.Vui.AspectRatioInfoPresentFlag,
+                    sps.Vui.AspectRatioIdc,
+                    sps.Vui.SarWidth,
+                    sps.Vui.SarHeight);
+                var dar = (double)sps.CroppedWidth * sarW / ((double)sps.CroppedHeight * sarH);
+                if (Math.Abs(dar - 16.0 / 9.0) < 0.06)
                     resolvedAspect = TSAspectRatio.ASPECT_16_9;
-                else if (Math.Abs(ratio - 4.0 / 3.0) < 0.05)
+                else if (Math.Abs(dar - 4.0 / 3.0) < 0.06)
                     resolvedAspect = TSAspectRatio.ASPECT_4_3;
+                else if (Math.Abs(dar - 2.21) < 0.06)
+                    resolvedAspect = TSAspectRatio.ASPECT_2_21;
             }
 
             if (resolvedAspect != TSAspectRatio.Unknown || stream.AspectRatioFromBitstream)
@@ -2702,6 +3090,82 @@ public static class TSCodecHEVC
 
         // Atomic reference swap so concurrent readers on UI threads never observe an in-progress list mutation.
         context.ExtendedFormatInfo = formatInfo;
+    }
+
+    private static bool TryResolveHevcFrameRate(
+        ExtendedDataSet context,
+        SeqParameterSet sps,
+        out int numeratorOut,
+        out int denominatorOut)
+    {
+        numeratorOut = 0;
+        denominatorOut = 0;
+
+        uint timeScale;
+        uint numUnitsInTick;
+        bool pocProportional;
+        uint numTicksPocDiffOneMinus1;
+        bool hasFixedElementalDuration;
+        uint elementalDurationMinus1;
+
+        if (sps.Vui is { TimingInfoPresentFlag: true, NumUnitsInTick: > 0, TimeScale: > 0 })
+        {
+            timeScale = sps.Vui.TimeScale;
+            numUnitsInTick = sps.Vui.NumUnitsInTick;
+            pocProportional = sps.Vui.PocProportionalToTimingFlag;
+            numTicksPocDiffOneMinus1 = sps.Vui.NumTicksPocDiffOneMinus1;
+            hasFixedElementalDuration = sps.Vui.HasFixedElementalDuration;
+            elementalDurationMinus1 = sps.Vui.ElementalDurationInTcMinus1;
+        }
+        else if (sps.VpsId < MaxVpsCount &&
+                 context.VideoParamSets[sps.VpsId] is
+                 {
+                     TimingInfoPresentFlag: true,
+                     NumUnitsInTick: > 0,
+                     TimeScale: > 0
+                 } vps)
+        {
+            timeScale = vps.TimeScale;
+            numUnitsInTick = vps.NumUnitsInTick;
+            pocProportional = vps.PocProportionalToTimingFlag;
+            numTicksPocDiffOneMinus1 = vps.NumTicksPocDiffOneMinus1;
+            hasFixedElementalDuration = vps.HasFixedElementalDuration;
+            elementalDurationMinus1 = vps.ElementalDurationInTcMinus1;
+        }
+        else
+        {
+            return false;
+        }
+
+        // H.265 Annex E (E.3.2 / E.3.3): apply elemental duration or POC-proportional tick multiplier,
+        // and double ticks per frame when pictures are coded as fields (field_seq_flag).
+        var ticksPerPicture = hasFixedElementalDuration
+            ? (ulong)elementalDurationMinus1 + 1UL
+            : pocProportional
+                ? (ulong)numTicksPocDiffOneMinus1 + 1UL
+                : 1UL;
+
+        var fieldFactor = sps.Vui.FieldSeqFlag ? 2UL : 1UL;
+
+        var denominator128 = (UInt128)numUnitsInTick * ticksPerPicture * fieldFactor;
+        if (denominator128 == 0 || denominator128 > ulong.MaxValue)
+            return false;
+
+        var numerator = (ulong)timeScale;
+        var denominator = (ulong)denominator128;
+        var gcd = TSH26XCommon.GreatestCommonDivisor(numerator, denominator);
+        if (gcd > 1)
+        {
+            numerator /= gcd;
+            denominator /= gcd;
+        }
+
+        if (numerator is 0 or > int.MaxValue || denominator is 0 or > int.MaxValue)
+            return false;
+
+        numeratorOut = (int)numerator;
+        denominatorOut = (int)denominator;
+        return true;
     }
 
     private static void AppendDynamicRangeFormatInfo(
