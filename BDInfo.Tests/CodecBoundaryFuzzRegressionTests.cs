@@ -36,6 +36,7 @@ public sealed class CodecBoundaryFuzzRegressionTests
             VideoBitstreamBuilder.BuildHevcSeiNal(
                 39,
                 true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload()),
                 (5U, VideoBitstreamBuilder.BuildX265UserDataPayload()),
                 (137U, VideoBitstreamBuilder.BuildHevcMasteringDisplayPayload(1000)),
                 (144U, VideoBitstreamBuilder.BuildHevcContentLightLevelPayload(1000, 400))),

@@ -445,4 +445,313 @@ public sealed class HevcCodecRegressionTests
         Assert.True(ctx.IsX265);
         Assert.Contains("late_packet=515", ctx.EncoderInfo);
     }
+
+    [Fact]
+    public void Scan_Hdr10PlusProfilesAndVersions_ReportDvdFabStyleVersionAndProfileDetails()
+    {
+        // 1. Standard UHD Blu-ray HDR10+ v1 Profile B (with tone mapping curve + targeted system display max luminance)
+        var profileBStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        var profileBAu = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcVpsNal(profileIdc: 2, tierFlag: true, levelIdc: 153),
+            VideoBitstreamBuilder.BuildHevcSpsNal(
+                profileIdc: 2,
+                tierFlag: true,
+                levelIdc: 153,
+                width: 3840,
+                height: 2160,
+                bitDepthLumaMinus8: 2,
+                colourPrimaries: 9,
+                transferCharacteristics: 16,
+                matrixCoefficients: 9,
+                numUnitsInTick: 1001,
+                timeScale: 24000),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 10_000_000U,
+                    toneMappingFlag: true)),
+                (137U, VideoBitstreamBuilder.BuildHevcMasteringDisplayPayload(1000)),
+                (144U, VideoBitstreamBuilder.BuildHevcContentLightLevelPayload(1000, 400))),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+
+        string? tag = null;
+        TSCodecHEVC.Scan(profileBStream, TestBufferHelper.CreateReadBuffer(profileBAu), ref tag, isFullScan: true, isEndOfStream: true);
+
+        Assert.Contains(
+            "2160p / 23.976 fps / 16:9 / Main 10 @ Level 5.1 @ High / 4:2:0 / 10 bits / 1000nits / HDR10+ v1 Profile B / ",
+            profileBStream.Description);
+        var profileBCtx = Assert.IsType<TSCodecHEVC.ExtendedDataSet>(profileBStream.ExtendedData);
+        Assert.True(profileBCtx.IsHdr10Plus);
+        Assert.Equal((byte)1, profileBCtx.Hdr10PlusApplicationVersion);
+        Assert.Equal(TSCodecHEVC.Hdr10PlusProfile.ProfileB, profileBCtx.Hdr10PlusProfile);
+
+        // 2. HDR10+ v1 Profile A (scene statistics without tone-mapping curve, zeroed fields triggering 0x00 0x00 0x03 RBSP escaping)
+        var profileAStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        var profileAAu = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 0U,
+                    numDistributionPercentiles: 0,
+                    toneMappingFlag: false,
+                    maxSclValue: 0U)),
+                (137U, VideoBitstreamBuilder.BuildHevcMasteringDisplayPayload(1000))),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+
+        tag = null;
+        TSCodecHEVC.Scan(profileAStream, TestBufferHelper.CreateReadBuffer(profileAAu), ref tag, isFullScan: true, isEndOfStream: true);
+
+        Assert.Contains("1000nits / HDR10+ v1 Profile A / ", profileAStream.Description);
+        var profileACtx = Assert.IsType<TSCodecHEVC.ExtendedDataSet>(profileAStream.ExtendedData);
+        Assert.Equal(TSCodecHEVC.Hdr10PlusProfile.ProfileA, profileACtx.Hdr10PlusProfile);
+
+        // 3. Multi-window (num_windows = 3), actual peak luminance grids, color saturation weight, and CTA-861-G application_version = 0
+        var v0MultiWinStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        var v0MultiWinAu = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 0,
+                    numWindows: 3,
+                    targetedSystemDisplayMaxLuminance: 4_000_000U,
+                    targetedActualPeakLuminanceFlag: true,
+                    masteringActualPeakLuminanceFlag: true,
+                    toneMappingFlag: true,
+                    colorSaturationMappingFlag: true))),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+
+        tag = null;
+        TSCodecHEVC.Scan(v0MultiWinStream, TestBufferHelper.CreateReadBuffer(v0MultiWinAu), ref tag, isFullScan: true, isEndOfStream: true);
+
+        Assert.Contains(" / HDR10+ v0 Profile B / ", v0MultiWinStream.Description);
+
+        // 4. Non-conformant combinations match hdr10plus_tool ("N/A" -> version only without Profile A or B):
+        //    (a) tone_mapping_flag = 1 with 0-nit target display
+        //    (b) tone_mapping_flag = 1 with > 0 target display but 0 Bézier curve anchors
+        //    (c) tone_mapping_flag = 0 with > 0 target display
+        (uint TargetLum, bool ToneMapping, ushort[]? Anchors)[] nonConformantCases =
+        [
+            (0U, true, null),
+            (10_000_000U, true, []),
+            (10_000_000U, false, null)
+        ];
+
+        foreach (var (targetLum, toneMapping, anchors) in nonConformantCases)
+        {
+            var unprofiledStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+            var unprofiledAu = BitWriter.Concat(
+                VideoBitstreamBuilder.BuildHevcVpsNal(),
+                VideoBitstreamBuilder.BuildHevcSpsNal(),
+                VideoBitstreamBuilder.BuildHevcPpsNal(),
+                VideoBitstreamBuilder.BuildHevcSeiNal(
+                    39,
+                    true,
+                    (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                        applicationVersion: 1,
+                        targetedSystemDisplayMaxLuminance: targetLum,
+                        toneMappingFlag: toneMapping,
+                        bezierCurveAnchors: anchors))),
+                VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+
+            tag = null;
+            TSCodecHEVC.Scan(unprofiledStream, TestBufferHelper.CreateReadBuffer(unprofiledAu), ref tag, isFullScan: true, isEndOfStream: true);
+
+            Assert.Contains(" / HDR10+ v1 / ", unprofiledStream.Description);
+            var unprofiledCtx = Assert.IsType<TSCodecHEVC.ExtendedDataSet>(unprofiledStream.ExtendedData);
+            Assert.Equal(TSCodecHEVC.Hdr10PlusProfile.None, unprofiledCtx.Hdr10PlusProfile);
+        }
+    }
+
+    [Fact]
+    public void Scan_Hdr10PlusMetadataCrossing4KbBoundaryAtByte4070_UpgradesFromProfileAToProfileB()
+    {
+        string? tag = null;
+        var leaderProfileA = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 0U,
+                    toneMappingFlag: false))),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+        var secondFrame = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcSliceNal(1, sliceType: 1));
+
+        var profileBPayload = VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+            applicationVersion: 1,
+            targetedSystemDisplayMaxLuminance: 10_000_000U,
+            toneMappingFlag: true);
+
+        // Case A: SUFFIX_SEI_NUT starting at exact byte 4070 (after VCL slice, straddling 4096, and > 2 KB before PES end).
+        var suffixStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        TSCodecHEVC.Scan(suffixStream, TestBufferHelper.CreateReadBuffer(leaderProfileA), ref tag, isFullScan: false);
+        TSCodecHEVC.Scan(suffixStream, TestBufferHelper.CreateReadBuffer(secondFrame), ref tag, isFullScan: false);
+        Assert.Contains(" / HDR10+ v1 Profile A / ", suffixStream.Description);
+
+        var slicePrefix = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcSliceNal(1, sliceType: 1));
+        Assert.True(slicePrefix.Length < 4070);
+
+        var suffixBoundaryPacket = BitWriter.Concat(
+            slicePrefix,
+            new byte[4070 - slicePrefix.Length],
+            VideoBitstreamBuilder.BuildHevcSeiNal(40, true, (4U, profileBPayload)),
+            new byte[3000]);
+
+        tag = null;
+        TSCodecHEVC.Scan(suffixStream, TestBufferHelper.CreateReadBuffer(suffixBoundaryPacket), ref tag, isFullScan: false);
+        Assert.Equal("P", tag);
+        Assert.Contains(" / HDR10+ v1 Profile B / ", suffixStream.Description);
+
+        // Case B: PREFIX_SEI_NUT starting at exact byte 4070 (straddling 4096 before the VCL slice).
+        var prefixStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        TSCodecHEVC.Scan(prefixStream, TestBufferHelper.CreateReadBuffer(leaderProfileA), ref tag, isFullScan: false);
+        TSCodecHEVC.Scan(prefixStream, TestBufferHelper.CreateReadBuffer(secondFrame), ref tag, isFullScan: false);
+        Assert.Contains(" / HDR10+ v1 Profile A / ", prefixStream.Description);
+
+        var aud = VideoBitstreamBuilder.BuildHevcAudNal();
+        var prefixBoundaryPacket = BitWriter.Concat(
+            aud,
+            new byte[4070 - aud.Length],
+            VideoBitstreamBuilder.BuildHevcSeiNal(39, true, (4U, profileBPayload)),
+            VideoBitstreamBuilder.BuildHevcSliceNal(1, sliceType: 1),
+            new byte[3000]);
+
+        tag = null;
+        TSCodecHEVC.Scan(prefixStream, TestBufferHelper.CreateReadBuffer(prefixBoundaryPacket), ref tag, isFullScan: false);
+        Assert.Equal("P", tag);
+        Assert.Contains(" / HDR10+ v1 Profile B / ", prefixStream.Description);
+    }
+
+    [Fact]
+    public void Scan_Hdr10PlusBlackLeaderUpgradeSuffixTailDualLayerDoviAndTruncatedReject_BehaveAccurately()
+    {
+        string? tag = null;
+
+        // 1. Truncated 8-byte T.35 header-only payload must NOT falsely trigger HDR10+ (falls back to HDR10)
+        byte[] truncatedHdr10PlusT35 = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x40];
+        var truncatedStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        var truncatedAu = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSeiNal(39, true, (4U, truncatedHdr10PlusT35)),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+
+        TSCodecHEVC.Scan(truncatedStream, TestBufferHelper.CreateReadBuffer(truncatedAu), ref tag, isFullScan: true, isEndOfStream: true);
+        var truncatedCtx = Assert.IsType<TSCodecHEVC.ExtendedDataSet>(truncatedStream.ExtendedData);
+        Assert.False(truncatedCtx.IsHdr10Plus);
+        Assert.Contains(" / HDR10 / ", truncatedStream.Description);
+        Assert.DoesNotContain("HDR10+", truncatedStream.Description);
+
+        // 2. Black leader frame starts as Profile A, then upgrades to Profile B on a subsequent fast-path leader packet
+        // (even via SUFFIX_SEI_NUT at the tail of an > 8 KB PES packet) and syncs the upgrade to the playlist stream.
+        var clipStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        var playlistStream = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        // Give playlistStream its own ExtendedDataSet first so SyncToPlaylistStream exercises incremental field merge.
+        var sdrInit = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2),
+            VideoBitstreamBuilder.BuildHevcAudNal());
+        TSCodecHEVC.Scan(playlistStream, TestBufferHelper.CreateReadBuffer(sdrInit), ref tag, isFullScan: false);
+        Assert.Contains(" / HDR10 / ", playlistStream.Description);
+
+        var leaderFrame0ProfileA = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 0U,
+                    toneMappingFlag: false)),
+                (137U, VideoBitstreamBuilder.BuildHevcMasteringDisplayPayload(1000))),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+        var leaderFrame1ProfileA = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcSliceNal(1, sliceType: 1));
+
+        TSCodecHEVC.Scan(clipStream, TestBufferHelper.CreateReadBuffer(leaderFrame0ProfileA), ref tag, isFullScan: false);
+        TSCodecHEVC.Scan(clipStream, TestBufferHelper.CreateReadBuffer(leaderFrame1ProfileA), ref tag, isFullScan: false);
+        TSCodecHEVC.SyncToPlaylistStream(clipStream, playlistStream);
+
+        Assert.True(clipStream.IsInitialized);
+        Assert.Contains("1000nits / HDR10+ v1 Profile A / ", clipStream.Description);
+        Assert.Contains("1000nits / HDR10+ v1 Profile A / ", playlistStream.Description);
+
+        // Frame 2 arrives on the warm fast path (> 8 KB PES) with Profile B in a trailing SUFFIX_SEI_NUT (NAL 40).
+        var leaderFrame2TailProfileB = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcSliceNal(1, sliceType: 1),
+            new byte[9000],
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                40,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 10_000_000U,
+                    toneMappingFlag: true))));
+
+        tag = null;
+        TSCodecHEVC.Scan(clipStream, TestBufferHelper.CreateReadBuffer(leaderFrame2TailProfileB), ref tag, isFullScan: false);
+        TSCodecHEVC.SyncToPlaylistStream(clipStream, playlistStream);
+
+        Assert.Equal("P", tag);
+        Assert.Contains("1000nits / HDR10+ v1 Profile B / ", clipStream.Description);
+        Assert.Contains("1000nits / HDR10+ v1 Profile B / ", playlistStream.Description);
+
+        // 3. Dual-track UHD BD (PID 0x1011 HDR10+ base + PID 0x1015 Dolby Vision EL) vs Single-track hybrid DV + HDR10+
+        var dvElStream = new TSVideoStream { PID = 0x1015, StreamType = TSStreamType.HEVC_VIDEO };
+        var dvElAu = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(width: 1920, height: 1080),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2),
+            VideoBitstreamBuilder.BuildValidDolbyVisionRpuNal());
+        TSCodecHEVC.Scan(dvElStream, TestBufferHelper.CreateReadBuffer(dvElAu), ref tag, isFullScan: true, isEndOfStream: true);
+        TSCodecHEVC.PropagateBaseLayerMetadata(clipStream, dvElStream);
+
+        Assert.Contains("1000nits / Dolby Vision MEL / ", dvElStream.Description);
+        Assert.DoesNotContain("HDR10+", dvElStream.Description);
+
+        var singleTrackHybrid = new TSVideoStream { PID = 0x1011, StreamType = TSStreamType.HEVC_VIDEO };
+        var hybridAu = BitWriter.Concat(
+            leaderFrame0ProfileA,
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 10_000_000U,
+                    toneMappingFlag: true))),
+            VideoBitstreamBuilder.BuildValidDolbyVisionRpuNal());
+        TSCodecHEVC.Scan(singleTrackHybrid, TestBufferHelper.CreateReadBuffer(hybridAu), ref tag, isFullScan: true, isEndOfStream: true);
+
+        Assert.Contains("1000nits / Dolby Vision / HDR10+ v1 Profile B / ", singleTrackHybrid.Description);
+    }
 }

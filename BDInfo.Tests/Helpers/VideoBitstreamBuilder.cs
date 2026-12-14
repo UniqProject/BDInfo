@@ -938,6 +938,116 @@ internal static class VideoBitstreamBuilder
         return payload;
     }
 
+    public static byte[] BuildHevcHdr10PlusItuTt35Payload(
+        byte applicationVersion = 1,
+        byte numWindows = 1,
+        uint targetedSystemDisplayMaxLuminance = 10_000_000U,
+        bool targetedActualPeakLuminanceFlag = false,
+        byte numDistributionPercentiles = 9,
+        bool masteringActualPeakLuminanceFlag = false,
+        bool toneMappingFlag = true,
+        ushort kneePointX = 512,
+        ushort kneePointY = 512,
+        ushort[]? bezierCurveAnchors = null,
+        bool colorSaturationMappingFlag = false,
+        byte colorSaturationWeight = 32,
+        uint maxSclValue = 10_000U)
+    {
+        var writer = new BitWriter();
+
+        // ITU-T T.35 + SMPTE ST 2094-40 header
+        writer.WriteBits(0xB5, 8);    // itu_t_t35_country_code (US)
+        writer.WriteBits(0x003C, 16); // itu_t_t35_terminal_provider_code (Samsung / HDR10+ LLC)
+        writer.WriteBits(0x0001, 16); // itu_t_t35_terminal_provider_oriented_code
+        writer.WriteBits(4, 8);       // application_identifier (ST 2094-40)
+        writer.WriteBits(applicationVersion, 8);
+
+        // ST 2094-40 dynamic metadata body
+        writer.WriteBits(numWindows, 2);
+        for (var w = 1; w < numWindows; w++)
+        {
+            writer.WriteBits(0, 16);   // window_upper_left_corner_x
+            writer.WriteBits(0, 16);   // window_upper_left_corner_y
+            writer.WriteBits(960, 16); // window_lower_right_corner_x
+            writer.WriteBits(540, 16); // window_lower_right_corner_y
+            writer.WriteBits(480, 16); // center_of_ellipse_x
+            writer.WriteBits(270, 16); // center_of_ellipse_y
+            writer.WriteBits(0, 8);    // rotation_angle
+            writer.WriteBits(200, 16); // semimajor_axis_internal_ellipse
+            writer.WriteBits(400, 16); // semimajor_axis_external_ellipse
+            writer.WriteBits(250, 16); // semiminor_axis_external_ellipse
+            writer.WriteBit(false);    // overlap_process_option
+        }
+
+        writer.WriteBits(targetedSystemDisplayMaxLuminance, 27);
+        writer.WriteBit(targetedActualPeakLuminanceFlag);
+        if (targetedActualPeakLuminanceFlag)
+        {
+            writer.WriteBits(2, 5); // num_rows
+            writer.WriteBits(2, 5); // num_cols
+            for (var i = 0; i < 4; i++)
+            {
+                writer.WriteBits(8, 4);
+            }
+        }
+
+        for (var w = 0; w < numWindows; w++)
+        {
+            writer.WriteBits(maxSclValue, 17); // maxscl[w][0]
+            writer.WriteBits(maxSclValue, 17); // maxscl[w][1]
+            writer.WriteBits(maxSclValue, 17); // maxscl[w][2]
+            writer.WriteBits(maxSclValue / 2U, 17); // average_maxrgb[w]
+            writer.WriteBits(numDistributionPercentiles, 4);
+            for (var i = 0; i < numDistributionPercentiles; i++)
+            {
+                writer.WriteBits((uint)Math.Min(99, (i + 1) * 10), 7); // distribution_maxrgb_percentages
+                writer.WriteBits((uint)((i + 1) * 1000), 17);          // distribution_maxrgb_percentiles
+            }
+
+            writer.WriteBits(0, 10); // fraction_bright_pixels[w]
+        }
+
+        writer.WriteBit(masteringActualPeakLuminanceFlag);
+        if (masteringActualPeakLuminanceFlag)
+        {
+            writer.WriteBits(2, 5); // num_rows
+            writer.WriteBits(2, 5); // num_cols
+            for (var i = 0; i < 4; i++)
+            {
+                writer.WriteBits(10, 4);
+            }
+        }
+
+        var anchors = bezierCurveAnchors ?? [102, 205, 307, 410, 512, 614, 717, 819, 922];
+        for (var w = 0; w < numWindows; w++)
+        {
+            writer.WriteBit(toneMappingFlag);
+            if (toneMappingFlag)
+            {
+                writer.WriteBits(kneePointX, 12);
+                writer.WriteBits(kneePointY, 12);
+                writer.WriteBits((uint)anchors.Length, 4);
+                foreach (var anchor in anchors)
+                {
+                    writer.WriteBits(anchor, 10);
+                }
+            }
+
+            writer.WriteBit(colorSaturationMappingFlag);
+            if (colorSaturationMappingFlag)
+            {
+                writer.WriteBits(colorSaturationWeight, 6);
+            }
+        }
+
+        while ((writer.BitLength & 7) != 0)
+        {
+            writer.WriteBit(false);
+        }
+
+        return writer.ToArray();
+    }
+
     public static byte[] BuildHevcPicTimingPayload(byte picStruct, byte sourceScanType = 1, bool duplicateFlag = false)
     {
         var writer = new BitWriter();

@@ -183,6 +183,103 @@ public sealed class TransportStreamAndPlaylistRegressionTests
     }
 
     [Fact]
+    public void Scan_QuickScanHevcM2tsWithHdr10PlusInThirdAndFourthPackets_DetectsHdr10PlusAndProfileBUpgrade()
+    {
+        // Reproduces quick-scan early termination: packets 1 and 2 have no HDR10+ SEI,
+        // packet 3 carries HDR10+ v1 Profile A, and packet 4 upgrades to HDR10+ v1 Profile B (at byte 4070).
+        foreach (var useFixedLengthPes in new[] { false, true })
+        {
+            var m2ts = new M2tsBuilder();
+            m2ts.AddPatPacket();
+            m2ts.AddPmtPacket((M2tsBuilder.DefaultVideoPid, TSStreamType.HEVC_VIDEO, null));
+            m2ts.AddPcrPacket(90_000);
+
+            var aud = VideoBitstreamBuilder.BuildHevcAudNal();
+            var vps = VideoBitstreamBuilder.BuildHevcVpsNal();
+            var sps = VideoBitstreamBuilder.BuildHevcSpsNal(width: 3840, height: 2160);
+            var pps = VideoBitstreamBuilder.BuildHevcPpsNal();
+            var idrSlice = VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2);
+            var pSlice = VideoBitstreamBuilder.BuildHevcSliceNal(1, sliceType: 1);
+
+            var profileASei = VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 0U,
+                    toneMappingFlag: false)));
+
+            var profileBSei = VideoBitstreamBuilder.BuildHevcSeiNal(
+                40,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload(
+                    applicationVersion: 1,
+                    targetedSystemDisplayMaxLuminance: 10_000_000U,
+                    toneMappingFlag: true)));
+
+            var au1 = BitWriter.Concat(aud, vps, sps, pps, idrSlice);
+            var au2 = BitWriter.Concat(aud, pSlice);
+            var au3 = BitWriter.Concat(aud, profileASei, pSlice);
+            var au4Prefix = BitWriter.Concat(aud, pSlice);
+            var au4 = BitWriter.Concat(au4Prefix, new byte[4070 - au4Prefix.Length], profileBSei, new byte[2500]);
+
+            byte[][] accessUnits = [au1, au2, au3, au4];
+            for (var i = 0; i < accessUnits.Length; i++)
+            {
+                var dts = 90_000UL + (ulong)i * 3_753UL;
+                // PES_packet_length counts the 3 optional PES header bytes + 10 PTS/DTS bytes + elementary payload.
+                ushort? explicitLen = useFixedLengthPes ? checked((ushort)(13 + accessUnits[i].Length)) : (ushort)0;
+                m2ts.AddVideoPes(
+                    M2tsBuilder.DefaultVideoPid,
+                    accessUnits[i],
+                    pts90k: dts + 3_753UL,
+                    dts90k: dts,
+                    explicitPesPacketLength: explicitLen);
+            }
+
+            var playlist = M2tsBuilder.CreatePlaylistForStreams((M2tsBuilder.DefaultVideoPid, TSStreamType.HEVC_VIDEO));
+            var streamFile = new TSStreamFile(new MemoryFileInfo("QUICK_HDR10PLUS_PKT3.M2TS", m2ts.ToArray()));
+            streamFile.Scan([playlist], isFullScan: false);
+
+            var clipVideo = Assert.IsType<TSVideoStream>(streamFile.Streams[M2tsBuilder.DefaultVideoPid]);
+            var playlistVideo = Assert.IsType<TSVideoStream>(playlist.Streams[M2tsBuilder.DefaultVideoPid]);
+            Assert.True(clipVideo.IsInitialized);
+            Assert.Contains(" / HDR10+ v1 Profile B / ", clipVideo.Description);
+            Assert.Contains(" / HDR10+ v1 Profile B / ", playlistVideo.Description);
+        }
+
+        // Single-frame fixed-length HEVC M2TS also finalizes IsInitialized cleanly at EOF.
+        var singlePayload = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildHevcAudNal(),
+            VideoBitstreamBuilder.BuildHevcVpsNal(),
+            VideoBitstreamBuilder.BuildHevcSpsNal(width: 3840, height: 2160),
+            VideoBitstreamBuilder.BuildHevcPpsNal(),
+            VideoBitstreamBuilder.BuildHevcSeiNal(
+                39,
+                true,
+                (4U, VideoBitstreamBuilder.BuildHevcHdr10PlusItuTt35Payload())),
+            VideoBitstreamBuilder.BuildHevcSliceNal(19, sliceType: 2));
+        var singleFixedM2ts = new M2tsBuilder();
+        singleFixedM2ts.AddPatPacket();
+        singleFixedM2ts.AddPmtPacket((M2tsBuilder.DefaultVideoPid, TSStreamType.HEVC_VIDEO, null));
+        singleFixedM2ts.AddPcrPacket(90_000);
+        singleFixedM2ts.AddVideoPes(
+            M2tsBuilder.DefaultVideoPid,
+            singlePayload,
+            pts90k: 90_000,
+            explicitPesPacketLength: checked((ushort)(8 + singlePayload.Length)));
+
+        var fixedPlaylist = M2tsBuilder.CreatePlaylistForStreams((M2tsBuilder.DefaultVideoPid, TSStreamType.HEVC_VIDEO));
+        var fixedFile = new TSStreamFile(new MemoryFileInfo("SINGLE_FIXED_HEVC.M2TS", singleFixedM2ts.ToArray()));
+        fixedFile.Scan([fixedPlaylist], isFullScan: false);
+
+        var fixedClip = Assert.IsType<TSVideoStream>(fixedFile.Streams[M2tsBuilder.DefaultVideoPid]);
+        var fixedPlVideo = Assert.IsType<TSVideoStream>(fixedPlaylist.Streams[M2tsBuilder.DefaultVideoPid]);
+        Assert.True(fixedClip.IsInitialized);
+        Assert.Contains(" / HDR10+ v1 Profile B / ", fixedPlVideo.Description);
+    }
+
+    [Fact]
     public void Scan_TruncatedFixedLengthFinalPes_IsNotScannedAndDoesNotDuplicatePreviousTag()
     {
         var m2ts = new M2tsBuilder();

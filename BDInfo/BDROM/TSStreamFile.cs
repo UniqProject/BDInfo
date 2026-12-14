@@ -318,6 +318,13 @@ public class TSStreamFile
             {
                 return false;
             }
+            if (!isFullScan &&
+                !isEndOfStream &&
+                finishedStream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } hevcStream &&
+                TSCodecHEVC.NeedsQuickScanMetadata(hevcStream))
+            {
+                return false;
+            }
             switch (finishedStream.StreamType)
             {
                 case TSStreamType.AVC_VIDEO:
@@ -1481,6 +1488,10 @@ public class TSStreamFile
                 if (!_streamStates.TryGetValue(stream.PID, out var streamState) ||
                     !streamState.TransferState)
                 {
+                    if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO, IsInitialized: false } hevcStream)
+                    {
+                        TSCodecHEVC.CompleteStreamAtEof(hevcStream);
+                    }
                     continue;
                 }
 
@@ -1503,6 +1514,10 @@ public class TSStreamFile
                 {
                     streamState.StreamTag = null;
                     streamState.StreamBuffer.Reset();
+                    if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO, IsInitialized: false } hevcStream)
+                    {
+                        TSCodecHEVC.CompleteStreamAtEof(hevcStream);
+                    }
                 }
             }
 

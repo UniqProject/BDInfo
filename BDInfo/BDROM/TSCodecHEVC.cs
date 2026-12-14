@@ -42,7 +42,6 @@ public static class TSCodecHEVC
     private const int MaxCpbCountMinus1 = 31;
 
     private const int FastScanChunkBytes = 4096;
-    private const int FastTailScanBytes = 2048;
     private const int SliceHeaderMaxBytes = 64;
     private const int MaxInitPesPackets = 64;
     private const int MaxLeaderMetadataFrames = 300;
@@ -280,6 +279,13 @@ public static class TSCodecHEVC
         FEL = 2
     }
 
+    internal enum Hdr10PlusProfile : byte
+    {
+        None = 0,
+        ProfileA = 1,
+        ProfileB = 2
+    }
+
     internal readonly record struct AppliedFormatSignature(
         int Width,
         int Height,
@@ -314,6 +320,9 @@ public static class TSCodecHEVC
         internal byte PreferredTransferCharacteristics { get; set; } = UnspecifiedTransferCharacteristic;
 
         internal bool IsHdr10Plus { get; set; }
+        internal bool HasHdr10PlusApplicationVersion { get; set; }
+        internal byte Hdr10PlusApplicationVersion { get; set; }
+        internal Hdr10PlusProfile Hdr10PlusProfile { get; set; }
         internal bool IsDolbyVision { get; set; }
         internal bool HasTrustedDoviSignaling { get; set; }
         internal bool HasDolbyVisionEnhancementLayer { get; set; }
@@ -433,6 +442,19 @@ public static class TSCodecHEVC
 
     public static bool IsDolbyVisionStream(TSStream? stream) =>
         stream is TSVideoStream { ExtendedData: ExtendedDataSet { IsDolbyVision: true } };
+
+    internal static bool NeedsQuickScanMetadata(TSVideoStream? stream) =>
+        stream is { StreamType: TSStreamType.HEVC_VIDEO, ExtendedData: ExtendedDataSet context } &&
+        context.PesPacketsScanned < MaxInitPesPackets &&
+        NeedsLeaderMetadataCheck(context);
+
+    internal static void CompleteStreamAtEof(TSVideoStream? stream)
+    {
+        if (stream is { StreamType: TSStreamType.HEVC_VIDEO, IsInitialized: false, ExtendedData: ExtendedDataSet context })
+        {
+            FinalizeScanState(stream, context, isEndOfStream: true);
+        }
+    }
 
     internal static void PropagateBaseLayerMetadata(TSVideoStream? baseStream, TSVideoStream? enhancementStream)
     {
@@ -557,10 +579,29 @@ public static class TSCodecHEVC
             changed = true;
         }
 
-        if (srcCtx.IsHdr10Plus && !dstCtx.IsHdr10Plus)
+        if (srcCtx.IsHdr10Plus)
         {
-            dstCtx.IsHdr10Plus = true;
-            changed = true;
+            if (!dstCtx.IsHdr10Plus)
+            {
+                dstCtx.IsHdr10Plus = true;
+                dstCtx.Hdr10PlusApplicationVersion = srcCtx.Hdr10PlusApplicationVersion;
+                dstCtx.HasHdr10PlusApplicationVersion = srcCtx.HasHdr10PlusApplicationVersion;
+                changed = true;
+            }
+            else if (srcCtx.HasHdr10PlusApplicationVersion &&
+                     (!dstCtx.HasHdr10PlusApplicationVersion ||
+                      srcCtx.Hdr10PlusApplicationVersion > dstCtx.Hdr10PlusApplicationVersion))
+            {
+                dstCtx.Hdr10PlusApplicationVersion = srcCtx.Hdr10PlusApplicationVersion;
+                dstCtx.HasHdr10PlusApplicationVersion = true;
+                changed = true;
+            }
+
+            if (srcCtx.Hdr10PlusProfile > dstCtx.Hdr10PlusProfile)
+            {
+                dstCtx.Hdr10PlusProfile = srcCtx.Hdr10PlusProfile;
+                changed = true;
+            }
         }
 
         if (dstCtx.MasteringDisplayMaxLuminanceNits == 0 && srcCtx.MasteringDisplayMaxLuminanceNits > 0)
@@ -691,37 +732,38 @@ public static class TSCodecHEVC
         ExtendedDataSet context,
         ref string? tag)
     {
-        var bufferStartPos = buffer.Position;
         var inspectLeaderMetadata = context.PesPacketsScanned <= MaxLeaderMetadataFrames && NeedsLeaderMetadataCheck(context);
 
-        var prefixLength = Math.Min(totalBytes, FastScanChunkBytes);
-        var prefixRented = ArrayPool<byte>.Shared.Rent(prefixLength);
+        // When leader metadata is still incomplete, inspect the full PES in one contiguous buffer so
+        // SEI or RPU NAL units starting near or crossing the 4 KB boundary are never split or missed.
+        var chunkLength = inspectLeaderMetadata ? totalBytes : Math.Min(totalBytes, FastScanChunkBytes);
+        var chunkRented = ArrayPool<byte>.Shared.Rent(chunkLength);
         try
         {
-            var prefixRead = buffer.Read(prefixRented.AsSpan(0, prefixLength));
-            if (prefixRead <= 4)
+            var bytesRead = buffer.Read(chunkRented.AsSpan(0, chunkLength));
+            if (bytesRead <= 4)
                 return;
 
             var needMoreData = ScanFastPrefixForSlice(
                 stream,
                 context,
-                prefixRented.AsSpan(0, prefixRead),
-                isCompleteBuffer: prefixRead >= totalBytes,
+                chunkRented.AsSpan(0, bytesRead),
+                isCompleteBuffer: bytesRead >= totalBytes,
                 inspectLeaderMetadata,
                 ref tag);
 
-            if (needMoreData && prefixRead < totalBytes)
+            if (needMoreData && bytesRead < totalBytes)
             {
-                var remaining = totalBytes - prefixRead;
+                var remaining = totalBytes - bytesRead;
                 var fullRented = ArrayPool<byte>.Shared.Rent(totalBytes);
                 try
                 {
-                    prefixRented.AsSpan(0, prefixRead).CopyTo(fullRented);
-                    var tailRead = buffer.Read(fullRented.AsSpan(prefixRead, remaining));
+                    chunkRented.AsSpan(0, bytesRead).CopyTo(fullRented);
+                    var tailRead = buffer.Read(fullRented.AsSpan(bytesRead, remaining));
                     ScanFastPrefixForSlice(
                         stream,
                         context,
-                        fullRented.AsSpan(0, prefixRead + tailRead),
+                        fullRented.AsSpan(0, bytesRead + tailRead),
                         isCompleteBuffer: true,
                         inspectLeaderMetadata,
                         ref tag);
@@ -731,14 +773,10 @@ public static class TSCodecHEVC
                     ArrayPool<byte>.Shared.Return(fullRented);
                 }
             }
-            else if (inspectLeaderMetadata && prefixRead < totalBytes && NeedsLeaderTailRpuCheck(context))
-            {
-                ScanTailForDolbyVision(stream, buffer, bufferStartPos, totalBytes, context);
-            }
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(prefixRented);
+            ArrayPool<byte>.Shared.Return(chunkRented);
         }
 
         if (context.MetadataDirty)
@@ -749,57 +787,11 @@ public static class TSCodecHEVC
 
     private static bool NeedsLeaderMetadataCheck(ExtendedDataSet context) =>
         !context.IsDolbyVision ||
+        (context.DolbyVisionProfile is 7 or 4 && context.DolbyVisionElType != DolbyVisionElType.FEL) ||
         !context.IsHdr10Plus ||
+        context.Hdr10PlusProfile != Hdr10PlusProfile.ProfileB ||
         !context.LightLevelAvailable ||
-        context.MasteringDisplayMaxLuminanceNits == 0 ||
-        NeedsLeaderTailRpuCheck(context);
-
-    private static bool NeedsLeaderTailRpuCheck(ExtendedDataSet context) =>
-        !context.IsDolbyVision ||
-        (context.DolbyVisionProfile is 7 or 4 && context.DolbyVisionElType != DolbyVisionElType.FEL);
-
-    private static void ScanTailForDolbyVision(
-        TSVideoStream stream,
-        TSStreamBuffer buffer,
-        long bufferStartPos,
-        int totalBytes,
-        ExtendedDataSet context)
-    {
-        var bufferEndPos = Math.Min(buffer.Length, bufferStartPos + totalBytes);
-        var tailLength = (int)Math.Min(FastTailScanBytes, bufferEndPos - buffer.Position);
-        if (tailLength <= 5)
-            return;
-
-        buffer.Seek(bufferEndPos - tailLength, SeekOrigin.Begin);
-        var tailRented = ArrayPool<byte>.Shared.Rent(tailLength);
-        try
-        {
-            var read = buffer.Read(tailRented.AsSpan(0, tailLength));
-            if (read <= 5)
-                return;
-
-            var tailSpan = tailRented.AsSpan(0, read);
-            var searchOffset = 0;
-            while (TSH26XCommon.TryReadNextAnnexBNal(tailSpan, ref searchOffset, minNalBytes: 2, out var nalSpan, out _))
-            {
-                if (nalSpan.Length < 2 || (nalSpan[0] & 0x80) != 0 || (nalSpan[1] & 0x07) == 0)
-                    continue;
-
-                var nalType = (HevcNalUnitType)((nalSpan[0] >> 1) & 0x3F);
-                if (nalType is HevcNalUnitType.DOLBY_VISION_RPU
-                    or HevcNalUnitType.DOLBY_VISION_EL
-                    or HevcNalUnitType.SUFFIX_SEI_NUT)
-                {
-                    string? ignoredTag = null;
-                    ProcessNalUnit(stream, context, nalSpan, sliceOnly: false, depth: 0, countPictures: false, ref ignoredTag);
-                }
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(tailRented);
-        }
-    }
+        context.MasteringDisplayMaxLuminanceNits == 0;
 
     private static bool ScanFastPrefixForSlice(
         TSVideoStream stream,
@@ -2097,22 +2089,64 @@ public static class TSCodecHEVC
         {
             case ItuTt35ProviderSamsungHdr10Plus:
             {
+                if (context.IsHdr10Plus &&
+                    context.HasHdr10PlusApplicationVersion &&
+                    context.Hdr10PlusProfile == Hdr10PlusProfile.ProfileB)
+                {
+                    break;
+                }
+
                 // SMPTE ST 2094-40 (HDR10+):
                 // terminal_provider_oriented_code (16) == 0x0001, application_identifier (8) == 4,
-                // application_version (8), num_windows (2 bits, valid range 1..3)
+                // application_version (8), followed by ST 2094-40 dynamic metadata bit payload.
                 if (msgPayload.Length - offset < 5)
                     return;
 
                 var providerOrientedCode = BinaryPrimitives.ReadUInt16BigEndian(msgPayload.Slice(offset, 2));
                 var applicationId = msgPayload[offset + 2];
-                var numWindows = (byte)((msgPayload[offset + 4] >> 6) & 0x03);
+                var applicationVersion = msgPayload[offset + 3];
 
-                if (providerOrientedCode == ItuTt35ProviderOrientedHdr10Plus &&
-                    applicationId == Hdr10PlusApplicationIdentifier &&
-                    numWindows is >= 1 and <= 3 &&
-                    !context.IsHdr10Plus)
+                if (providerOrientedCode != ItuTt35ProviderOrientedHdr10Plus ||
+                    applicationId != Hdr10PlusApplicationIdentifier)
+                {
+                    return;
+                }
+
+                var dynamicPayload = msgPayload[(offset + 4)..];
+                if (!TryParseHdr10PlusPayload(dynamicPayload, out var profile))
+                {
+                    // Forward-compatibility fallback for future ST 2094-40 application_version >= 2 revisions
+                    // whose body syntax may diverge while preserving valid header and num_windows (1..3).
+                    var fallbackWindows = (byte)((dynamicPayload[0] >> 6) & 0x03);
+                    if (applicationVersion < 2 || dynamicPayload.Length < 15 || fallbackWindows is < 1 or > 3)
+                        return;
+
+                    profile = Hdr10PlusProfile.None;
+                }
+
+                var changed = false;
+                if (!context.IsHdr10Plus)
                 {
                     context.IsHdr10Plus = true;
+                    changed = true;
+                }
+
+                if (!context.HasHdr10PlusApplicationVersion ||
+                    applicationVersion > context.Hdr10PlusApplicationVersion)
+                {
+                    context.Hdr10PlusApplicationVersion = applicationVersion;
+                    context.HasHdr10PlusApplicationVersion = true;
+                    changed = true;
+                }
+
+                if (profile > context.Hdr10PlusProfile)
+                {
+                    context.Hdr10PlusProfile = profile;
+                    changed = true;
+                }
+
+                if (changed)
+                {
                     context.MetadataDirty = true;
                 }
 
@@ -3205,11 +3239,11 @@ public static class TSCodecHEVC
             };
             formatInfo.Add(dvLabel);
             if (context.IsHdr10Plus)
-                formatInfo.Add("HDR10+");
+                formatInfo.Add(FormatHdr10PlusLabel(context));
         }
         else if (context.IsHdr10Plus)
         {
-            formatInfo.Add("HDR10+");
+            formatInfo.Add(FormatHdr10PlusLabel(context));
         }
         else if (isPqHdr)
         {
@@ -3219,6 +3253,138 @@ public static class TSCodecHEVC
         {
             formatInfo.Add("HLG");
         }
+    }
+
+    private static bool TryParseHdr10PlusPayload(ReadOnlySpan<byte> payload, out Hdr10PlusProfile profile)
+    {
+        profile = Hdr10PlusProfile.None;
+        var reader = new RbspBitReader(payload);
+
+        // SMPTE ST 2094-40 / CTA-861-G Annex S: num_windows u(2), valid range 1..3.
+        if (!reader.TryReadBits(2, out var numWindows) || numWindows is < 1 or > 3)
+            return false;
+
+        // Window geometry for secondary windows w = 1..num_windows - 1:
+        // 4 corner coords * u(16) + 2 ellipse centers * u(16) + rotation_angle u(8) +
+        // 3 ellipse semiaxes * u(16) + overlap_process_option u(1) = 153 bits per window.
+        if (numWindows > 1 && !reader.TrySkipBits((numWindows - 1L) * 153L))
+            return false;
+
+        if (!reader.TryReadBits(27, out var targetedDisplayMaxLuminance) ||
+            !reader.TryReadBit(out var targetedActualPeakLuminanceFlag))
+        {
+            return false;
+        }
+
+        if (targetedActualPeakLuminanceFlag)
+        {
+            if (!reader.TryReadBits(5, out var numRowsTargeted) ||
+                !reader.TryReadBits(5, out var numColsTargeted) ||
+                !reader.TrySkipBits((long)numRowsTargeted * numColsTargeted * 4L))
+            {
+                return false;
+            }
+        }
+
+        for (var w = 0U; w < numWindows; w++)
+        {
+            // maxscl[w][0..2] (3 * u(17) = 51 bits) + average_maxrgb[w] u(17) = 68 bits
+            if (!reader.TrySkipBits(68) ||
+                !reader.TryReadBits(4, out var numDistributionPercentiles) ||
+                // distribution_maxrgb_percentages[w][i] u(7) + distribution_maxrgb_percentiles[w][i] u(17) = 24 bits each
+                !reader.TrySkipBits(numDistributionPercentiles * 24L) ||
+                // fraction_bright_pixels[w] u(10)
+                !reader.TrySkipBits(10))
+            {
+                return false;
+            }
+        }
+
+        if (!reader.TryReadBit(out var masteringActualPeakLuminanceFlag))
+            return false;
+
+        if (masteringActualPeakLuminanceFlag)
+        {
+            if (!reader.TryReadBits(5, out var numRowsMastering) ||
+                !reader.TryReadBits(5, out var numColsMastering) ||
+                !reader.TrySkipBits((long)numRowsMastering * numColsMastering * 4L))
+            {
+                return false;
+            }
+        }
+
+        var anyToneMappingFlag = false;
+        var hasProfileBToneMapping = false;
+
+        for (var w = 0U; w < numWindows; w++)
+        {
+            if (!reader.TryReadBit(out var toneMappingFlag))
+                return false;
+
+            if (toneMappingFlag)
+            {
+                anyToneMappingFlag = true;
+                // knee_point_x[w] u(12) + knee_point_y[w] u(12) = 24 bits, num_bezier_curve_anchors[w] u(4)
+                if (!reader.TrySkipBits(24) ||
+                    !reader.TryReadBits(4, out var numBezierAnchors) ||
+                    // bezier_curve_anchors[w][i] u(10)
+                    !reader.TrySkipBits(numBezierAnchors * 10L))
+                {
+                    return false;
+                }
+
+                if (targetedDisplayMaxLuminance > 0 && numBezierAnchors > 0)
+                {
+                    hasProfileBToneMapping = true;
+                }
+            }
+
+            if (!reader.TryReadBit(out var colorSaturationMappingFlag))
+                return false;
+
+            if (colorSaturationMappingFlag && !reader.TrySkipBits(6))
+                return false;
+        }
+
+        if (hasProfileBToneMapping)
+        {
+            profile = Hdr10PlusProfile.ProfileB;
+        }
+        else if (targetedDisplayMaxLuminance == 0 && !anyToneMappingFlag)
+        {
+            profile = Hdr10PlusProfile.ProfileA;
+        }
+
+        return true;
+    }
+
+    private static string FormatHdr10PlusLabel(ExtendedDataSet context)
+    {
+        if (!context.HasHdr10PlusApplicationVersion)
+        {
+            return context.Hdr10PlusProfile switch
+            {
+                Hdr10PlusProfile.ProfileB => "HDR10+ Profile B",
+                Hdr10PlusProfile.ProfileA => "HDR10+ Profile A",
+                _ => "HDR10+"
+            };
+        }
+
+        return (context.Hdr10PlusApplicationVersion, context.Hdr10PlusProfile) switch
+        {
+            (1, Hdr10PlusProfile.ProfileB) => "HDR10+ v1 Profile B",
+            (1, Hdr10PlusProfile.ProfileA) => "HDR10+ v1 Profile A",
+            (1, _) => "HDR10+ v1",
+            (0, Hdr10PlusProfile.ProfileB) => "HDR10+ v0 Profile B",
+            (0, Hdr10PlusProfile.ProfileA) => "HDR10+ v0 Profile A",
+            (0, _) => "HDR10+ v0",
+            (var version, Hdr10PlusProfile.ProfileB) =>
+                string.Create(CultureInfo.InvariantCulture, $"HDR10+ v{version} Profile B"),
+            (var version, Hdr10PlusProfile.ProfileA) =>
+                string.Create(CultureInfo.InvariantCulture, $"HDR10+ v{version} Profile A"),
+            (var version, _) =>
+                string.Create(CultureInfo.InvariantCulture, $"HDR10+ v{version}")
+        };
     }
 
     private static string FormatEncodingProfile(SeqParameterSet sps)
