@@ -1521,6 +1521,14 @@ public class TSStreamFile
                 }
             }
 
+            foreach (var stream in Streams.Values)
+            {
+                if (stream is TSAudioStream { StreamType: TSStreamType.AC3_PLUS_AUDIO, IsInitialized: false } ac3PlusStream)
+                {
+                    TSCodecAC3.CompleteStreamAtEof(ac3PlusStream);
+                }
+            }
+
             // TODO: Frame reorder for streams encoded with b-pyramid > 0
             BigInteger ptsLast = 0;
             BigInteger ptsDiff = 0;

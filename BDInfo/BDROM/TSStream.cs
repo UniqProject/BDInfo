@@ -836,6 +836,7 @@ public class TSAudioStream : TSStream
         stream.LFE = LFE;
         stream.DialNorm = DialNorm;
         stream.AudioMode = AudioMode;
+        stream.HasExtensions = HasExtensions;
         stream.ExtendedData = ExtendedData;
 
         if (CoreStream != null)

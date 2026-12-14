@@ -165,14 +165,15 @@ public sealed class TSStreamBufferRegressionTests
         plainWriter.WriteBits(16, 5);      // bsid = 16 (E-AC-3)
         plainWriter.WriteBits(27, 5);      // dialnorm = -27 dB
         plainWriter.WriteBit(false);       // compre = 0
-        for (var i = 0; i < 48; i++)
+        while (plainWriter.BitLength < 64 * 8)
         {
-            plainWriter.WriteBits(0x00, 8);
+            plainWriter.WriteBit(false);
         }
 
         var plainStream = new TSAudioStream { StreamType = TSStreamType.AC3_PLUS_AUDIO };
         string? tag = null;
-        var plainBuffer = TestBufferHelper.CreateReadBuffer(plainWriter.ToArray());
+        var plainFrame = plainWriter.ToArray();
+        var plainBuffer = TestBufferHelper.CreateReadBuffer(BitWriter.Concat(plainFrame, plainFrame));
         TSCodecAC3.Scan(plainStream, plainBuffer, ref tag);
 
         Assert.True(plainStream.IsInitialized);
@@ -182,12 +183,12 @@ public sealed class TSStreamBufferRegressionTests
         Assert.False(plainStream.HasExtensions);
 
         // Build an E-AC-3 frame with EMDF sync 0x5838, a first non-JOC payload > 32 bits (6 bytes = 48 bits),
-        // followed by JOC payload ID 14 with joc_num_objects > 0 (Dolby Atmos).
+        // followed by JOC payload ID 14 with joc_num_objects_bits = 15 (16 objects, Dolby Atmos per ETSI TS 103 420).
         var atmosWriter = new BitWriter();
         atmosWriter.WriteBits(0x0B77, 16);
         atmosWriter.WriteBits(0, 2);
         atmosWriter.WriteBits(0, 3);
-        atmosWriter.WriteBits(63, 11);
+        atmosWriter.WriteBits(63, 11);     // frmsiz = 63 -> 128 bytes
         atmosWriter.WriteBits(0, 2);
         atmosWriter.WriteBits(3, 2);
         atmosWriter.WriteBits(7, 3);
@@ -197,7 +198,7 @@ public sealed class TSStreamBufferRegressionTests
         atmosWriter.WriteBit(false);
 
         atmosWriter.WriteBits(0x5838, 16); // EMDF syncword
-        atmosWriter.WriteBits(24, 16);     // emdf_container_size
+        atmosWriter.WriteBits(24, 16);     // emdf_container_size = 24 bytes
         atmosWriter.WriteBits(0, 2);       // emdf_version = 0
         atmosWriter.WriteBits(0, 3);       // key_id = 0
 
@@ -207,23 +208,33 @@ public sealed class TSStreamBufferRegressionTests
         atmosWriter.WriteBit(false);       // duratione = 0
         atmosWriter.WriteBit(false);       // groupide = 0
         atmosWriter.WriteBit(false);       // codecdatae = 0
-        atmosWriter.WriteBit(true);        // discard_unknown_payload = 1 (returns immediately from EmdfPayloadConfig)
-        atmosWriter.WriteBits(6, 8);       // emdf_payload_size = 6 bytes (48 bits)
-        atmosWriter.WriteBits(0, 49);      // 48 payload bits + 1 bit skipped by BSSkipBits(emdfPayloadSize + 1)
+        atmosWriter.WriteBit(true);        // discard_unknown_payload = 1
+        atmosWriter.WriteBits(6, 8);       // emdf_payload_size = 6 bytes (variable_bits(8) value)
+        atmosWriter.WriteBit(false);       // variable_bits(8) read_more = 0
+        atmosWriter.WriteBits(0, 48);      // 48 payload bits
 
-        // Second payload: ID = 14 (JOC / Atmos), EmdfPayloadConfig with discard_unknown_payload = 1, 12 prefix bits + 6-bit object count = 16
+        // Second payload: ID = 14 (JOC / Atmos), size = 6 bytes (48 bits >= 46 mandatory bits for 16 objects),
+        // joc_dmx_config_idx = 0, joc_num_objects_bits = 15 (16 objects)
         atmosWriter.WriteBits(14, 5);      // emdf_payload_id = 14
         atmosWriter.WriteBit(false);
         atmosWriter.WriteBit(false);
         atmosWriter.WriteBit(false);
         atmosWriter.WriteBit(false);
         atmosWriter.WriteBit(true);
-        atmosWriter.WriteBits(0, 12);
-        atmosWriter.WriteBits(16, 6);      // joc_num_objects = 16 > 0 => Atmos
-        atmosWriter.WriteBits(0, 32);
+        atmosWriter.WriteBits(6, 8);       // emdf_payload_size = 6 bytes (>= 46 bits required for 16 objects)
+        atmosWriter.WriteBit(false);       // variable_bits(8) read_more = 0
+        atmosWriter.WriteBits(0, 3);       // joc_dmx_config_idx = 0 (5.X)
+        atmosWriter.WriteBits(15, 6);      // joc_num_objects_bits = 15 (16 objects, max allowed)
+        atmosWriter.WriteBits(0, 39);      // joc_ext_config_idx (3) + joc_info (18 + 16) + 2 padding bits = 39 bits
+
+        while (atmosWriter.BitLength < 128 * 8)
+        {
+            atmosWriter.WriteBit(false);
+        }
 
         var atmosStream = new TSAudioStream { StreamType = TSStreamType.AC3_PLUS_AUDIO };
-        var atmosBuffer = TestBufferHelper.CreateReadBuffer(atmosWriter.ToArray());
+        var atmosFrame = atmosWriter.ToArray();
+        var atmosBuffer = TestBufferHelper.CreateReadBuffer(BitWriter.Concat(atmosFrame, atmosFrame));
         TSCodecAC3.Scan(atmosStream, atmosBuffer, ref tag);
 
         Assert.True(atmosStream.IsInitialized);

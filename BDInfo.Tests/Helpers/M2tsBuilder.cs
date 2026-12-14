@@ -97,12 +97,27 @@ internal sealed class M2tsBuilder
         ushort? explicitPesPacketLength = null,
         bool forceMidPesAdaptationField = false)
     {
-        var pesHeader = BuildVideoPesHeader(pts90k, dts90k, explicitPesPacketLength);
+        var pesHeader = BuildPesHeader(0xE0, pts90k, dts90k, explicitPesPacketLength);
         var fullPes = new byte[pesHeader.Length + elementaryPayload.Length];
         Buffer.BlockCopy(pesHeader, 0, fullPes, 0, pesHeader.Length);
         elementaryPayload.CopyTo(fullPes.AsSpan(pesHeader.Length));
 
         PacketizePes(pid, fullPes, forceMidPesAdaptationField);
+    }
+
+    public void AddAudioPes(
+        ushort pid,
+        ReadOnlySpan<byte> elementaryPayload,
+        ulong pts90k,
+        byte streamId = 0xFD)
+    {
+        var pesPayloadLength = checked((ushort)(3 + 5 + elementaryPayload.Length));
+        var pesHeader = BuildPesHeader(streamId, pts90k, dts90k: null, explicitPesPacketLength: pesPayloadLength);
+        var fullPes = new byte[pesHeader.Length + elementaryPayload.Length];
+        Buffer.BlockCopy(pesHeader, 0, fullPes, 0, pesHeader.Length);
+        elementaryPayload.CopyTo(fullPes.AsSpan(pesHeader.Length));
+
+        PacketizePes(pid, fullPes, forceMidPesAdaptationField: false);
     }
 
     public byte[] ToArray() => [.. _m2tsBytes];
@@ -125,6 +140,10 @@ internal sealed class M2tsBuilder
             if (stream is TSVideoStream video)
             {
                 playlist.VideoStreams.Add(video);
+            }
+            else if (stream is TSAudioStream audio)
+            {
+                playlist.AudioStreams.Add(audio);
             }
         }
 
@@ -237,7 +256,8 @@ internal sealed class M2tsBuilder
         return packet;
     }
 
-    private static byte[] BuildVideoPesHeader(
+    private static byte[] BuildPesHeader(
+        byte streamId,
         ulong pts90k,
         ulong? dts90k,
         ushort? explicitPesPacketLength)
@@ -250,7 +270,7 @@ internal sealed class M2tsBuilder
         header[0] = 0x00;
         header[1] = 0x00;
         header[2] = 0x01;
-        header[3] = 0xE0; // video stream_id
+        header[3] = streamId;
         header[4] = (byte)((pesLength >> 8) & 0xFF);
         header[5] = (byte)(pesLength & 0xFF);
         header[6] = 0x84; // '10', data_alignment_indicator=1

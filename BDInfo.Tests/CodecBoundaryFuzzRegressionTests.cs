@@ -88,4 +88,71 @@ public sealed class CodecBoundaryFuzzRegressionTests
             }
         }
     }
+
+    [Fact]
+    public void Ac3AndEac3_TruncatedPrefixesUnalignedOffsetsAndMaliciousVariableBits_NeverThrowOrExceedBufferLength()
+    {
+        var ac3Core = Ac3CodecRegressionTests.BuildAc3Frame(
+            bsid: 6,
+            srCode: 0,
+            frameSizeCode: 36,
+            acMod: 7,
+            lfeOn: true,
+            dialNorm: 27,
+            dsurexmod: 2);
+        var eac3DepAtmos = Ac3CodecRegressionTests.BuildEac3Frame(
+            strmTyp: 1,
+            substreamId: 0,
+            frameSizeBytes: 1024,
+            fscod: 0,
+            numBlksCodOrFscod2: 3,
+            acMod: 6,
+            lfeOn: false,
+            dialNorm: 27,
+            customChanMap: 0x0240,
+            includeInfomdate: true,
+            addbsiPayload: [0x01, 16],
+            rawBodyAfterBsi: Ac3CodecRegressionTests.BuildEmdfContainer(
+                (11U, true, new byte[260]),
+                (14U, false, Ac3CodecRegressionTests.BuildJocPayload(1, 15, 32))));
+
+        var combinedAu = BitWriter.Concat(ac3Core, eac3DepAtmos);
+
+        // Sweep every prefix length 0..combinedAu.Length across AC3_AUDIO and AC3_PLUS_AUDIO.
+        for (var len = 0; len <= combinedAu.Length; len += len < 128 ? 1 : 17)
+        {
+            foreach (var streamType in new[] { TSStreamType.AC3_AUDIO, TSStreamType.AC3_PLUS_AUDIO })
+            {
+                var stream = new TSAudioStream { PID = 0x1100, StreamType = streamType };
+                var buffer = TestBufferHelper.CreateReadBuffer(combinedAu.AsSpan(0, len));
+                string? tag = null;
+                TSCodecAC3.Scan(stream, buffer, ref tag);
+                Assert.InRange(buffer.Position, 0, buffer.Length);
+            }
+        }
+
+        // Sweep unaligned leading garbage + malicious EMDF syncwords followed by all-0xFF variable_bits overflow attempts.
+        var malicious = new byte[256];
+        malicious.AsSpan().Fill(0xFF);
+        malicious[0] = 0x0B;
+        malicious[1] = 0x77;
+        malicious[2] = 0x00;
+        malicious[3] = 0x7F; // frmsiz = 127 -> 256 bytes
+        malicious[4] = 0x3F; // fscod = 0, numblkscod = 3, acmod = 7, lfeon = 1
+        malicious[5] = (16 << 3) | 0x07; // bsid = 16
+        malicious[12] = 0x58;
+        malicious[13] = 0x38;
+        malicious[14] = 0x00;
+        malicious[15] = 0x80; // emdf_container_size = 128, followed by all 0xFF variable_bits
+
+        for (var len = 0; len <= malicious.Length; len++)
+        {
+            var stream = new TSAudioStream { PID = 0x1100, StreamType = TSStreamType.AC3_PLUS_AUDIO };
+            var buffer = TestBufferHelper.CreateReadBuffer(malicious.AsSpan(0, len));
+            string? tag = null;
+            TSCodecAC3.Scan(stream, buffer, ref tag);
+            Assert.InRange(buffer.Position, 0, buffer.Length);
+            Assert.False(stream.HasExtensions);
+        }
+    }
 }
