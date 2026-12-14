@@ -46,6 +46,7 @@ public static class TSCodecAC3
     private const byte DolbySurroundExEncoded = 2;
 
     private const uint EmdfPayloadEnd = 0;
+    private const uint EmdfPayloadOamd = 11;
     private const uint EmdfPayloadJoc = 14;
     private const uint EmdfExtendedPayloadId = 0x1F;
     private const uint MinJocPayloadBytes = 4;
@@ -53,6 +54,23 @@ public static class TSCodecAC3
     private const uint MaxJocNumObjectsBits = 15;
     private const uint MaxAtmosComplexityIndex = 16;
     private const ulong MaxVariableBitsValue = 0x00FF_FFFFUL;
+
+    // ETSI TS 103 420 Table 12 10-bit standard bed_channel_assignment[] masks (LSB = index 0, MSB = index 9).
+    private const uint StdBedSingleChannelMask = 1U << 1; // RC_C
+    private const uint StdBedPairedChannelMask =
+        (1U << 0) | // RC_L / RC_R
+        (1U << 3) | // RC_LS / RC_RS
+        (1U << 4) | // RC_TFL / RC_TFR
+        (1U << 5) | // RC_TBL / RC_TBR (RC_LB / RC_RB)
+        (1U << 6) | // RC_TSL / RC_TSR
+        (1U << 7) | // RC_HFL / RC_HFR
+        (1U << 8);  // RC_LW / RC_RW
+    private const uint StdBedLfeChannelMask =
+        (1U << 2) | // RC_LFE
+        (1U << 9);  // RC_LFE2
+
+    // ETSI TS 103 420 Table 13 Intermediate Spatial Format channel counts (indices 0..4 fit <= 16 E-AC-3 JOC elements).
+    private static ReadOnlySpan<byte> IsfChannelCounts => [4, 8, 10, 14, 15];
 
     // ETSI TS 103 420 Table 50 number of JOC parameter bands (joc_num_bands_idx 0..7).
     private static ReadOnlySpan<byte> JocParameterBands => [1, 3, 5, 7, 9, 12, 15, 23];
@@ -124,7 +142,8 @@ public static class TSCodecAC3
         TSAudioMode AudioMode,
         bool HasCustomChannelMap,
         Eac3ChannelMap CustomChannelMap,
-        bool HasAtmos)
+        bool HasAtmos,
+        int AtmosObjectCount)
     {
         public bool IsDependent => IsEac3 && Eac3Type == Eac3StreamType.DEPENDENT;
 
@@ -136,6 +155,7 @@ public static class TSCodecAC3
     {
         public int PesPacketsScanned;
         public ParsedSyncFrame? CoreFrame;
+        public byte ActiveIndependentProgramId;
         public readonly ParsedSyncFrame?[] DependentSubstreams = new ParsedSyncFrame?[MaxSubstreams];
         public byte SeenDependentMask;
 
@@ -149,9 +169,15 @@ public static class TSCodecAC3
             var bit = (byte)(1 << frame.SubstreamId);
             if ((SeenDependentMask & bit) != 0)
             {
-                if (frame.HasAtmos && DependentSubstreams[frame.SubstreamId] is { HasAtmos: false } existing)
+                if (frame.HasAtmos &&
+                    DependentSubstreams[frame.SubstreamId] is { } existing &&
+                    (!existing.HasAtmos || frame.AtmosObjectCount > existing.AtmosObjectCount))
                 {
-                    DependentSubstreams[frame.SubstreamId] = existing with { HasAtmos = true };
+                    DependentSubstreams[frame.SubstreamId] = existing with
+                    {
+                        HasAtmos = true,
+                        AtmosObjectCount = Math.Max(existing.AtmosObjectCount, frame.AtmosObjectCount)
+                    };
                 }
 
                 return false;
@@ -198,7 +224,9 @@ public static class TSCodecAC3
 
             if (stream.StreamType != TSStreamType.AC3_PLUS_AUDIO)
             {
-                if (!currentFrame.IsDependent)
+                var acceptsEac3 = stream.StreamType == TSStreamType.AC3_PLUS_SECONDARY_AUDIO;
+                if (currentFrame is { IsDependent: false, SubstreamId: 0 } &&
+                    (!currentFrame.IsEac3 || acceptsEac3))
                 {
                     ApplyIndependentFrame(stream, in currentFrame);
                     FinalizeInitialized(stream);
@@ -330,6 +358,42 @@ public static class TSCodecAC3
         return crc;
     }
 
+    internal static bool TryScanLegacyAc3Core(
+        TSAudioStream coreStream,
+        ReadOnlySpan<byte> data,
+        out int consumedEndOffset)
+    {
+        consumedEndOffset = 0;
+        var searchLimit = data.Length - MinSyncFrameHeaderBytes;
+        for (var idx = 0; idx <= searchLimit; idx++)
+        {
+            if (data[idx] != 0x0B)
+            {
+                var next0B = data[idx..].IndexOf((byte)0x0B);
+                if (next0B < 0 || idx + next0B > searchLimit)
+                {
+                    break;
+                }
+
+                idx += next0B;
+            }
+
+            if (data[idx + 1] != 0x77 ||
+                !TryParseSyncFrameAt(data, idx, isUnalignedSearch: idx > 0, out var frame) ||
+                frame.IsEac3)
+            {
+                continue;
+            }
+
+            ApplyIndependentFrame(coreStream, in frame);
+            FinalizeInitialized(coreStream);
+            consumedEndOffset = Math.Min(data.Length, idx + frame.FrameSizeBytes);
+            return true;
+        }
+
+        return false;
+    }
+
     private static bool ProcessAc3PlusFrame(
         TSAudioStream stream,
         ref PendingStreamState? state,
@@ -337,22 +401,47 @@ public static class TSCodecAC3
     {
         if (!frame.IsDependent)
         {
-            if (state is { CoreFrame: { } existingCore })
+            state ??= CreateAndAttachState(stream);
+
+            // ETSI TS 102 366 §E.1.2.3: independent substreams with substreamid 1..7 are separate audio programs.
+            if (frame.SubstreamId != 0)
             {
-                // A second independent frame arrived: the previous access unit is complete.
+                state.ActiveIndependentProgramId = frame.SubstreamId;
+                return false;
+            }
+
+            state.ActiveIndependentProgramId = 0;
+
+            if (state.CoreFrame is { } existingCore)
+            {
+                // A second Program 0 independent frame arrived: the previous access unit is complete.
+                var sameProgramFormat =
+                    frame.IsEac3 == existingCore.IsEac3 &&
+                    frame.SampleRate == existingCore.SampleRate &&
+                    frame.EffectiveChannelMap == existingCore.EffectiveChannelMap;
+
+                var mergedCore = sameProgramFormat &&
+                                 frame.HasAtmos &&
+                                 (!existingCore.HasAtmos || frame.AtmosObjectCount > existingCore.AtmosObjectCount)
+                    ? existingCore with
+                    {
+                        HasAtmos = true,
+                        AtmosObjectCount = Math.Max(existingCore.AtmosObjectCount, frame.AtmosObjectCount)
+                    }
+                    : existingCore;
+
                 if (state.SeenDependentMask != 0)
                 {
-                    ApplyCombinedCoreAndDependents(stream, in existingCore, state);
+                    ApplyCombinedCoreAndDependents(stream, in mergedCore, state);
                 }
                 else
                 {
-                    ApplyIndependentFrame(stream, in existingCore);
+                    ApplyIndependentFrame(stream, in mergedCore);
                 }
 
                 return true;
             }
 
-            state ??= CreateAndAttachState(stream);
             state.CoreFrame = frame;
 
             // Populate core properties immediately so 1-packet clips already carry valid metadata.
@@ -368,6 +457,11 @@ public static class TSCodecAC3
         }
 
         state ??= CreateAndAttachState(stream);
+        if (state.ActiveIndependentProgramId != 0)
+        {
+            return false;
+        }
+
         _ = state.TryAddDependent(in frame);
 
         if (state.CoreFrame is { } activeCore)
@@ -404,6 +498,7 @@ public static class TSCodecAC3
         stream.BitRate = frame.BitRate;
         stream.AudioMode = frame.AudioMode;
         stream.HasExtensions = frame.HasAtmos;
+        stream.AtmosObjectCount = frame.HasAtmos ? frame.AtmosObjectCount : 0;
         stream.CoreStream = null;
         stream.IsVBR = false;
 
@@ -423,6 +518,7 @@ public static class TSCodecAC3
         var combinedMask = coreFrame.EffectiveChannelMap;
         var totalBitRate = coreFrame.BitRate;
         var hasAtmos = coreFrame.HasAtmos;
+        var atmosObjectCount = coreFrame.HasAtmos ? coreFrame.AtmosObjectCount : 0;
         var dependentDialNorm = 0;
         var primaryDepAudioMode = TSAudioMode.Unknown;
         var hasPrimaryDep = false;
@@ -437,6 +533,10 @@ public static class TSCodecAC3
             combinedMask = CombineChannelMasks(combinedMask, dep.EffectiveChannelMap);
             totalBitRate += dep.BitRate;
             hasAtmos |= dep.HasAtmos;
+            if (dep.HasAtmos && dep.AtmosObjectCount > atmosObjectCount)
+            {
+                atmosObjectCount = dep.AtmosObjectCount;
+            }
 
             if (hasPrimaryDep)
             {
@@ -456,6 +556,7 @@ public static class TSCodecAC3
         stream.LFE = lfe;
         stream.BitRate = totalBitRate;
         stream.HasExtensions = hasAtmos;
+        stream.AtmosObjectCount = hasAtmos ? atmosObjectCount : 0;
         stream.IsVBR = false;
 
         stream.AudioMode = fullRange switch
@@ -487,6 +588,7 @@ public static class TSCodecAC3
             DialNorm = coreFrame.DialNorm,
             AudioMode = coreFrame.AudioMode,
             HasExtensions = coreFrame.HasAtmos,
+            AtmosObjectCount = coreFrame.HasAtmos ? coreFrame.AtmosObjectCount : 0,
             IsVBR = false,
             IsInitialized = true
         };
@@ -741,7 +843,8 @@ public static class TSCodecAC3
             AudioMode: audioMode,
             HasCustomChannelMap: false,
             CustomChannelMap: Eac3ChannelMap.NONE,
-            HasAtmos: false);
+            HasAtmos: false,
+            AtmosObjectCount: 0);
         return true;
     }
 
@@ -869,9 +972,17 @@ public static class TSCodecAC3
             lfeOn,
             out var dsurmod,
             out var dsurexmod,
-            out var hasAddbsiAtmos);
+            out var hasAddbsiAtmos,
+            out var addbsiComplexityIndex);
 
-        var hasAtmos = hasAddbsiAtmos || DetectEmdfAtmos(frameSpan, postCoreBsiBitOffset, frameSizeBytes);
+        var hasEmdfAtmos = DetectEmdfAtmos(
+            frameSpan,
+            postCoreBsiBitOffset,
+            frameSizeBytes,
+            addbsiComplexityIndex,
+            out var emdfAtmosObjectCount);
+        var hasAtmos = hasAddbsiAtmos || hasEmdfAtmos;
+        var atmosObjectCount = hasEmdfAtmos ? emdfAtmosObjectCount : 0;
 
         var actualBlocks = Eac3BlocksPerFrame[numBlksCod];
         var samplesPerFrame = actualBlocks * 256L;
@@ -892,7 +1003,8 @@ public static class TSCodecAC3
             AudioMode: audioMode,
             HasCustomChannelMap: hasCustomChanMap,
             CustomChannelMap: customChanMap,
-            HasAtmos: hasAtmos);
+            HasAtmos: hasAtmos,
+            AtmosObjectCount: atmosObjectCount);
         return true;
     }
 
@@ -905,11 +1017,13 @@ public static class TSCodecAC3
         bool lfeOn,
         out uint dsurmod,
         out uint dsurexmod,
-        out bool hasAtmos)
+        out bool hasAtmos,
+        out int complexityIndexOut)
     {
         dsurmod = 0;
         dsurexmod = 0;
         hasAtmos = false;
+        complexityIndexOut = 0;
 
         if (!reader.TryReadBit(out var mixmdatExists))
         {
@@ -992,6 +1106,7 @@ public static class TSCodecAC3
             }
             case Eac3StreamType.DEPENDENT:
             case Eac3StreamType.RESERVED:
+            default:
                 break;
         }
 
@@ -1017,14 +1132,17 @@ public static class TSCodecAC3
 
         // ETSI TS 103 420: addbsi byte 0 = 7 zero reserved bits + flag_ec3_extension_type_a (1),
         // byte 1 = complexity_index_type_a (1..16).
-        if (addbsiBytes >= 2 &&
-            reader.TryReadBits(8, out var extFlags) &&
-            reader.TryReadBits(8, out var complexityIndex) &&
-            extFlags == 0x01 &&
-            complexityIndex is >= 1 and <= MaxAtmosComplexityIndex)
+        if (addbsiBytes < 2 ||
+            !reader.TryReadBits(8, out var extFlags) ||
+            !reader.TryReadBits(8, out var complexityIndex) ||
+            extFlags != 0x01 ||
+            complexityIndex is < 1 or > MaxAtmosComplexityIndex)
         {
-            hasAtmos = true;
+            return;
         }
+
+        hasAtmos = true;
+        complexityIndexOut = (int)complexityIndex;
     }
 
     private static bool TrySkipEac3MixMetadata(
@@ -1140,8 +1258,14 @@ public static class TSCodecAC3
         return true;
     }
 
-    private static bool DetectEmdfAtmos(ReadOnlySpan<byte> frameSpan, long startBitOffset, int nominalFrameBytes)
+    private static bool DetectEmdfAtmos(
+        ReadOnlySpan<byte> frameSpan,
+        long startBitOffset,
+        int nominalFrameBytes,
+        int expectedComplexityIndex,
+        out int atmosObjectCount)
     {
+        atmosObjectCount = 0;
         var totalBits = frameSpan.Length * 8L;
         if (startBitOffset < 0 || startBitOffset + 32 > totalBits)
         {
@@ -1175,7 +1299,12 @@ public static class TSCodecAC3
                 }
 
                 var syncEndBitOffset = (nextByteIdx + 1L) * 8L - shift;
-                if (TryParseEmdfContainerForAtmos(frameSpan, syncEndBitOffset, nominalFrameBytes))
+                if (TryParseEmdfContainerForAtmos(
+                        frameSpan,
+                        syncEndBitOffset,
+                        nominalFrameBytes,
+                        expectedComplexityIndex,
+                        out atmosObjectCount))
                 {
                     return true;
                 }
@@ -1188,8 +1317,11 @@ public static class TSCodecAC3
     private static bool TryParseEmdfContainerForAtmos(
         ReadOnlySpan<byte> frameSpan,
         long afterSyncBitOffset,
-        int nominalFrameBytes)
+        int nominalFrameBytes,
+        int expectedComplexityIndex,
+        out int atmosObjectCount)
     {
+        atmosObjectCount = 0;
         var reader = new SpanBitReader(frameSpan, afterSyncBitOffset);
         if (!reader.TryReadBits(16, out var containerSizeBytes))
         {
@@ -1235,50 +1367,305 @@ public static class TSCodecAC3
             return false;
         }
 
+        var hasValidJoc = false;
+        int? matchedOamdObjects = null;
+        Span<(uint? GroupId, int DynamicObjects)> seenOamd = stackalloc (uint?, int)[8];
+        Span<uint?> seenJocGroups = stackalloc uint?[8];
+        var seenOamdCount = 0;
+        var seenJocCount = 0;
+
         while (containerReader.RemainingBits >= 5)
         {
             if (!containerReader.TryReadBits(5, out var payloadId) ||
                 payloadId == EmdfPayloadEnd)
             {
-                return false;
+                break;
             }
 
             if (payloadId == EmdfExtendedPayloadId)
             {
                 if (!containerReader.TryReadVariableBits(5, out var extPayloadId))
                 {
-                    return false;
+                    break;
                 }
 
                 payloadId += extPayloadId;
             }
 
-            if (!TrySkipEmdfPayloadConfig(ref containerReader) ||
+            if (!TryParseEmdfPayloadConfig(ref containerReader, out var payloadGroupId) ||
                 !containerReader.TryReadVariableBits(8, out var payloadSizeBytes) ||
-                payloadSizeBytes > containerSizeBytes)
+                payloadSizeBytes > containerSizeBytes ||
+                containerReader.RemainingBits < payloadSizeBytes * 8L)
             {
-                return false;
+                break;
             }
 
-            if (payloadId == EmdfPayloadJoc)
+            if (payloadId == EmdfPayloadOamd)
             {
-                if (payloadSizeBytes < MinJocPayloadBytes ||
-                    containerReader.RemainingBits < payloadSizeBytes * 8L)
+                var oamdReader = containerReader.CreateBoundedSlice(payloadSizeBytes * 8L);
+                if (TryParseOamdDynamicObjects(ref oamdReader, expectedComplexityIndex, out var parsedOamdObjects))
+                {
+                    for (var i = 0; i < seenJocCount; i++)
+                    {
+                        if (seenJocGroups[i] != payloadGroupId)
+                        {
+                            continue;
+                        }
+
+                        matchedOamdObjects = parsedOamdObjects;
+                        break;
+                    }
+
+                    if (matchedOamdObjects.HasValue)
+                    {
+                        break;
+                    }
+
+                    if (seenOamdCount < seenOamd.Length)
+                    {
+                        seenOamd[seenOamdCount++] = (payloadGroupId, parsedOamdObjects);
+                    }
+                }
+            }
+            else if (payloadId == EmdfPayloadJoc)
+            {
+                if (payloadSizeBytes < MinJocPayloadBytes)
                 {
                     return false;
                 }
 
                 var jocReader = containerReader.CreateBoundedSlice(payloadSizeBytes * 8L);
-                return TryValidateJocPayload(ref jocReader);
+                if (!TryValidateJocPayload(ref jocReader))
+                {
+                    return false;
+                }
+
+                hasValidJoc = true;
+                for (var i = 0; i < seenOamdCount; i++)
+                {
+                    if (seenOamd[i].GroupId != payloadGroupId)
+                    {
+                        continue;
+                    }
+
+                    matchedOamdObjects = seenOamd[i].DynamicObjects;
+                    break;
+                }
+
+                if (matchedOamdObjects.HasValue)
+                {
+                    break;
+                }
+
+                if (seenJocCount < seenJocGroups.Length)
+                {
+                    seenJocGroups[seenJocCount++] = payloadGroupId;
+                }
             }
 
             if (!containerReader.TrySkipBits(payloadSizeBytes * 8L))
             {
-                return false;
+                break;
             }
         }
 
-        return false;
+        if (!hasValidJoc)
+        {
+            return false;
+        }
+
+        // ETSI TS 103 420 §8.2 Table 56: only pair OAMD (Payload 11) with a JOC (Payload 14) sharing the same EMDF group_id.
+        atmosObjectCount = matchedOamdObjects ?? 0;
+        return true;
+    }
+
+    private static bool TryParseOamdDynamicObjects(
+        ref SpanBitReader oamdReader,
+        int expectedComplexityIndex,
+        out int dynamicObjectCount)
+    {
+        dynamicObjectCount = 0;
+
+        // ETSI TS 103 420 §5.5.2 object_audio_metadata_payload() & §8.3.2.2 (E-AC-3 JOC max 16 total audio elements):
+        if (!oamdReader.TryReadBits(2, out var oaMdVersion))
+        {
+            return false;
+        }
+
+        if (oaMdVersion == 3)
+        {
+            if (!oamdReader.TryReadBits(3, out var oaMdVersionExt))
+            {
+                return false;
+            }
+
+            oaMdVersion += oaMdVersionExt;
+        }
+
+        if (oaMdVersion != 0 ||
+            !oamdReader.TryReadBits(5, out var objectCountBits))
+        {
+            return false;
+        }
+
+        if (objectCountBits == 0x1FU)
+        {
+            if (!oamdReader.TryReadBits(7, out var objectCountExt))
+            {
+                return false;
+            }
+
+            objectCountBits += objectCountExt;
+        }
+
+        var totalObjects = (int)objectCountBits + 1;
+        if (totalObjects is < 1 or > (int)MaxAtmosComplexityIndex)
+        {
+            return false;
+        }
+
+        if (expectedComplexityIndex > 0 && totalObjects != expectedComplexityIndex)
+        {
+            return false;
+        }
+
+        // ETSI TS 103 420 §5.5.3 program_assignment():
+        if (!oamdReader.TryReadBit(out var dynObjectOnly))
+        {
+            return false;
+        }
+
+        if (dynObjectOnly)
+        {
+            if (!oamdReader.TryReadBit(out var lfePresent))
+            {
+                return false;
+            }
+
+            var dynOnlyObjects = totalObjects - (lfePresent ? 1 : 0);
+            if (dynOnlyObjects <= 0)
+            {
+                return false;
+            }
+
+            dynamicObjectCount = dynOnlyObjects;
+            return true;
+        }
+
+        // content_description (4 bits, LSB-indexed: 0x1 = bed, 0x2 = ISF, 0x4 = dynamic objects, 0x8 = reserved).
+        if (!oamdReader.TryReadBits(4, out var contentDesc))
+        {
+            return false;
+        }
+
+        var hasBed = (contentDesc & 0x1U) != 0;
+        var hasIsf = (contentDesc & 0x2U) != 0;
+        var hasDynamicObjects = (contentDesc & 0x4U) != 0;
+        var hasReserved = (contentDesc & 0x8U) != 0;
+        if (!hasBed && !hasIsf && !hasDynamicObjects)
+        {
+            return false;
+        }
+
+        var bedElements = 0;
+        if (hasBed)
+        {
+            if (!oamdReader.TrySkipBits(1) || // b_bed_chan_distribute
+                !oamdReader.TryReadBit(out var multiBeds))
+            {
+                return false;
+            }
+
+            var bedInstances = 1;
+            if (multiBeds)
+            {
+                if (!oamdReader.TryReadBits(3, out var numBedsBits))
+                {
+                    return false;
+                }
+
+                bedInstances = (int)numBedsBits + 2;
+            }
+
+            for (var bed = 0; bed < bedInstances; bed++)
+            {
+                if (!oamdReader.TryReadBit(out var lfeOnly))
+                {
+                    return false;
+                }
+
+                if (lfeOnly)
+                {
+                    bedElements += 1;
+                    continue;
+                }
+
+                if (!oamdReader.TryReadBit(out var isStandardAssign))
+                {
+                    return false;
+                }
+
+                if (isStandardAssign)
+                {
+                    if (!oamdReader.TryReadBits(10, out var stdMask) || stdMask == 0)
+                    {
+                        return false;
+                    }
+
+                    var single = BitOperations.PopCount(stdMask & StdBedSingleChannelMask);
+                    var paired = BitOperations.PopCount(stdMask & StdBedPairedChannelMask);
+                    var lfe = BitOperations.PopCount(stdMask & StdBedLfeChannelMask);
+                    bedElements += single + paired * 2 + lfe;
+                }
+                else
+                {
+                    if (!oamdReader.TryReadBits(17, out var nonStdMask) || nonStdMask == 0)
+                    {
+                        return false;
+                    }
+
+                    bedElements += BitOperations.PopCount(nonStdMask);
+                }
+            }
+        }
+
+        var isfElements = 0;
+        if (hasIsf)
+        {
+            if (!oamdReader.TryReadBits(3, out var isfIdx) || isfIdx >= IsfChannelCounts.Length)
+            {
+                return false;
+            }
+
+            isfElements = IsfChannelCounts[(int)isfIdx];
+        }
+
+        var dynamicObjects = 0;
+        if (hasDynamicObjects)
+        {
+            if (!oamdReader.TryReadBits(5, out var numDynObjBits))
+            {
+                return false;
+            }
+
+            dynamicObjects = (int)numDynObjBits + 1;
+        }
+
+        // ETSI TS 103 420 §5.5.3 & §5.6.4.1: reserved_data_size_bits is 4 bits -> (reserved_data_size_bits + 1) bytes.
+        if (hasReserved &&
+            (!oamdReader.TryReadBits(4, out var reservedBytesMinus1) ||
+             !oamdReader.TrySkipBits((reservedBytesMinus1 + 1L) * 8L)))
+        {
+            return false;
+        }
+
+        if (bedElements + isfElements + dynamicObjects != totalObjects)
+        {
+            return false;
+        }
+
+        dynamicObjectCount = dynamicObjects;
+        return true;
     }
 
     private static bool TryValidateJocPayload(ref SpanBitReader jocReader)
@@ -1344,8 +1731,10 @@ public static class TSCodecAC3
         return jocReader.RemainingBits >= minJocDataBits;
     }
 
-    private static bool TrySkipEmdfPayloadConfig(ref SpanBitReader reader)
+    private static bool TryParseEmdfPayloadConfig(ref SpanBitReader reader, out uint? groupId)
     {
+        groupId = null;
+
         if (!reader.TryReadBit(out var sampleOffsetExists))
         {
             return false;
@@ -1371,9 +1760,14 @@ public static class TSCodecAC3
             return false;
         }
 
-        if (groupIdExists && !reader.TryReadVariableBits(2, out _))
+        if (groupIdExists)
         {
-            return false;
+            if (!reader.TryReadVariableBits(2, out var parsedGroupId))
+            {
+                return false;
+            }
+
+            groupId = parsedGroupId;
         }
 
         if (!TrySkipOptionalField(ref reader, 8) || // codecdatae / codecdata

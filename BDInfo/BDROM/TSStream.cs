@@ -688,6 +688,7 @@ public class TSAudioStream : TSStream
     public int BitDepth;
     public int LFE;
     public int DialNorm;
+    public int AtmosObjectCount;
 
     public bool HasExtensions = false;
 
@@ -766,6 +767,14 @@ public class TSAudioStream : TSStream
         get
         {
             var description = ChannelDescription;
+            if (StreamType is TSStreamType.AC3_TRUE_HD_AUDIO or TSStreamType.AC3_PLUS_AUDIO &&
+                HasExtensions &&
+                AtmosObjectCount > 0 &&
+                !string.IsNullOrEmpty(description))
+            {
+                var objectLabel = AtmosObjectCount == 1 ? "object" : "objects";
+                description += FormattableString.Invariant($"+{AtmosObjectCount:D} {objectLabel}");
+            }
 
             if (SampleRate > 0)
             {
@@ -813,7 +822,7 @@ public class TSAudioStream : TSStream
             if (CoreStream == null) return description;
             var codec = CoreStream.StreamType switch
             {
-                TSStreamType.AC3_AUDIO => "AC3 Embedded",
+                TSStreamType.AC3_AUDIO => "AC3 Core",
                 TSStreamType.DTS_AUDIO => "DTS Core",
                 TSStreamType.AC3_PLUS_AUDIO => "DD+ Embedded",
                 _ => ""
@@ -835,6 +844,7 @@ public class TSAudioStream : TSStream
         stream.BitDepth = BitDepth;
         stream.LFE = LFE;
         stream.DialNorm = DialNorm;
+        stream.AtmosObjectCount = AtmosObjectCount;
         stream.AudioMode = AudioMode;
         stream.HasExtensions = HasExtensions;
         stream.ExtendedData = ExtendedData;

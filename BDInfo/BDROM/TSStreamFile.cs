@@ -276,6 +276,7 @@ public class TSStreamFile
             case TSStreamType.AC3_TRUE_HD_AUDIO:
                 TSCodecTrueHD.Scan(
                     (TSAudioStream)stream, buffer, ref streamState.StreamTag);
+                SyncTrueHdMetadata((TSAudioStream)stream);
                 break;
 
             case TSStreamType.LPCM_AUDIO:
@@ -322,6 +323,15 @@ public class TSStreamFile
                 !isEndOfStream &&
                 finishedStream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } hevcStream &&
                 TSCodecHEVC.NeedsQuickScanMetadata(hevcStream))
+            {
+                return false;
+            }
+            if (!isFullScan &&
+                !isEndOfStream &&
+                finishedStream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } trueHdStream &&
+                TSCodecTrueHD.NeedsBitDepthResolution(trueHdStream) &&
+                _streamStates.TryGetValue(trueHdStream.PID, out var thdState) &&
+                thdState.TransferCount < TSCodecTrueHD.MaxQuickScanBitDepthPesPackets)
             {
                 return false;
             }
@@ -1052,7 +1062,9 @@ public class TSStreamFile
 
                                 if (!stream.IsInitialized ||
                                     stream.IsVideoStream ||
-                                    stream.IsGraphicsStream)
+                                    stream.IsGraphicsStream ||
+                                    (stream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } trueHdAudio &&
+                                     TSCodecTrueHD.NeedsBitDepthResolution(trueHdAudio)))
                                 {
                                     streamState.StreamBuffer.Add(
                                         buffer, i, offset);
@@ -1523,9 +1535,14 @@ public class TSStreamFile
 
             foreach (var stream in Streams.Values)
             {
-                if (stream is TSAudioStream { StreamType: TSStreamType.AC3_PLUS_AUDIO, IsInitialized: false } ac3PlusStream)
+                switch (stream)
                 {
-                    TSCodecAC3.CompleteStreamAtEof(ac3PlusStream);
+                    case TSAudioStream { StreamType: TSStreamType.AC3_PLUS_AUDIO, IsInitialized: false } ac3PlusStream:
+                        TSCodecAC3.CompleteStreamAtEof(ac3PlusStream);
+                        break;
+                    case TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO, IsInitialized: false } trueHdStream:
+                        TSCodecTrueHD.CompleteStreamAtEof(trueHdStream);
+                        break;
                 }
             }
 
@@ -1545,6 +1562,7 @@ public class TSStreamFile
 
             SyncAvcMetadata();
             SyncHevcMetadata();
+            SyncTrueHdMetadata();
         }
         catch (ThreadInterruptedException)
         {
@@ -1668,6 +1686,59 @@ public class TSStreamFile
                     angleStream is TSVideoStream { StreamType: TSStreamType.AVC_VIDEO } angleVideo)
                 {
                     TSCodecAVC.SyncToPlaylistStream(clipVideo, angleVideo);
+                }
+            }
+        }
+    }
+
+    private void SyncTrueHdMetadata(TSAudioStream singleStream = null)
+    {
+        if (_playlists == null)
+        {
+            return;
+        }
+
+        if (singleStream != null)
+        {
+            SyncTrueHdStreamToPlaylists(singleStream);
+            return;
+        }
+
+        foreach (var stream in Streams.Values)
+        {
+            if (stream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } clipAudio)
+            {
+                SyncTrueHdStreamToPlaylists(clipAudio);
+            }
+        }
+    }
+
+    private void SyncTrueHdStreamToPlaylists(TSAudioStream clipAudio)
+    {
+        if (clipAudio is not { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO })
+        {
+            return;
+        }
+
+        foreach (var playlist in _playlists)
+        {
+            if (playlist == null)
+            {
+                continue;
+            }
+
+            if (playlist.Streams.TryGetValue(clipAudio.PID, out var playlistStream) &&
+                playlistStream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } playlistAudio)
+            {
+                TSCodecTrueHD.SyncToPlaylistStream(clipAudio, playlistAudio);
+            }
+
+            foreach (var angleDict in playlist.AngleStreams)
+            {
+                if (angleDict.TryGetValue(clipAudio.PID, out var angleStream) &&
+                    angleStream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } angleAudio)
+                {
+                    TSCodecTrueHD.SyncToPlaylistStream(clipAudio, angleAudio);
                 }
             }
         }

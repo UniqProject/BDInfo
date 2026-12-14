@@ -113,7 +113,12 @@ public sealed class CodecBoundaryFuzzRegressionTests
             includeInfomdate: true,
             addbsiPayload: [0x01, 16],
             rawBodyAfterBsi: Ac3CodecRegressionTests.BuildEmdfContainer(
-                (11U, true, new byte[260]),
+                (11U, true, Ac3CodecRegressionTests.BuildOamdPayload(
+                    totalObjects: 16,
+                    dynObjectOnly: false,
+                    stdBedMask: 0x003F,
+                    dynamicObjectCount: 6)),
+                (12U, true, new byte[260]),
                 (14U, false, Ac3CodecRegressionTests.BuildJocPayload(1, 15, 32))));
 
         var combinedAu = BitWriter.Concat(ac3Core, eac3DepAtmos);
@@ -152,6 +157,72 @@ public sealed class CodecBoundaryFuzzRegressionTests
             string? tag = null;
             TSCodecAC3.Scan(stream, buffer, ref tag);
             Assert.InRange(buffer.Position, 0, buffer.Length);
+            Assert.False(stream.HasExtensions);
+        }
+    }
+
+    [Fact]
+    public void TrueHd_TruncatedPrefixesUnalignedOffsetsAndMaliciousExtensions_NeverThrowOrExceedBufferLength()
+    {
+        var atmosPayload = TrueHdCodecRegressionTests.Build16ChChannelMeaningPayload(
+            dialNorm: 27,
+            mixLevelCode: 15,
+            codedElements: 16,
+            dynObjectOnly: false,
+            stdBedMask: 0x0006,
+            isfIndex: 2,
+            dynamicObjectCount: 4);
+        var thdAtmosAu = TrueHdCodecRegressionTests.BuildTrueHdMajorSyncAu(
+            rateBits: 0,
+            chanAssign6Ch: 0x0F,
+            chanAssign8Ch: 0x004F,
+            peakDataRate: 3200,
+            substreams: 4,
+            extendedSubstreamInfo: 3,
+            substreamInfo: 0xFC,
+            extraChannelMeaningPayload: atmosPayload,
+            includeSubstream3Restart: true);
+        var thdDeltaAu = TrueHdCodecRegressionTests.BuildTrueHdDeltaAu(substreams: 4);
+        var ac3Core = Ac3CodecRegressionTests.BuildAc3Frame(
+            bsid: 8,
+            srCode: 0,
+            frameSizeCode: 16,
+            acMod: 7,
+            lfeOn: true,
+            dialNorm: 27);
+
+        var combined = BitWriter.Concat([0x99, 0xF8, 0x72], thdAtmosAu, thdDeltaAu, ac3Core);
+
+        // Sweep every prefix length across cold TrueHD + Core combined stream and EOF finalization.
+        for (var len = 0; len <= combined.Length; len += len < 160 ? 1 : 13)
+        {
+            var stream = new TSAudioStream { PID = 0x1100, StreamType = TSStreamType.AC3_TRUE_HD_AUDIO };
+            var buffer = TestBufferHelper.CreateReadBuffer(combined.AsSpan(0, len));
+            string? tag = null;
+            TSCodecTrueHD.Scan(stream, buffer, ref tag);
+            Assert.InRange(buffer.Position, 0, buffer.Length);
+            TSCodecTrueHD.CompleteStreamAtEof(stream);
+        }
+
+        // Sweep malicious 0xF8726FBA major sync with max extra_channel_meaning_length = 15 (32 extra bytes) and all-0xFF payload.
+        var malicious = new byte[128];
+        malicious.AsSpan().Fill(0xFF);
+        malicious[0] = 0xF8;
+        malicious[1] = 0x72;
+        malicious[2] = 0x6F;
+        malicious[3] = 0xBA;
+        malicious[4] = 0x00; // ratebits = 0
+        malicious[8] = 0xB7;
+        malicious[9] = 0x52; // signature = 0xB752
+
+        for (var len = 0; len <= malicious.Length; len++)
+        {
+            var stream = new TSAudioStream { PID = 0x1100, StreamType = TSStreamType.AC3_TRUE_HD_AUDIO };
+            var buffer = TestBufferHelper.CreateReadBuffer(malicious.AsSpan(0, len));
+            string? tag = null;
+            TSCodecTrueHD.Scan(stream, buffer, ref tag);
+            Assert.InRange(buffer.Position, 0, buffer.Length);
+            Assert.False(stream.IsInitialized);
             Assert.False(stream.HasExtensions);
         }
     }

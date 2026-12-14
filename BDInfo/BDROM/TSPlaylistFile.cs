@@ -767,13 +767,21 @@ public class TSPlaylistFile
                     {
                         audioStream.SampleRate = clipAudioStream.SampleRate;
                     }
-                    if (clipAudioStream.BitDepth > audioStream.BitDepth)
+                    var clipBitDepthUnresolved = clipAudioStream.ExtendedData is TSCodecTrueHD.TrueHdMetadata { IsBitDepthResolved: false };
+                    var playlistBitDepthUnresolved = audioStream.ExtendedData is TSCodecTrueHD.TrueHdMetadata { IsBitDepthResolved: false };
+                    if ((playlistBitDepthUnresolved && !clipBitDepthUnresolved) ||
+                        (audioStream.BitDepth == 0 && clipAudioStream.BitDepth > 0) ||
+                        (!clipBitDepthUnresolved && clipAudioStream.BitDepth > audioStream.BitDepth))
                     {
                         audioStream.BitDepth = clipAudioStream.BitDepth;
                     }
                     if (clipAudioStream.DialNorm < audioStream.DialNorm)
                     {
                         audioStream.DialNorm = clipAudioStream.DialNorm;
+                    }
+                    if (clipAudioStream.AtmosObjectCount > audioStream.AtmosObjectCount)
+                    {
+                        audioStream.AtmosObjectCount = clipAudioStream.AtmosObjectCount;
                     }
                     if (clipAudioStream.AudioMode != TSAudioMode.Unknown)
                     {
@@ -783,7 +791,9 @@ public class TSPlaylistFile
                     {
                         audioStream.HasExtensions = clipAudioStream.HasExtensions;
                     }
-                    if (!Equals(clipAudioStream.ExtendedData, audioStream.ExtendedData))
+                    if (!Equals(clipAudioStream.ExtendedData, audioStream.ExtendedData) &&
+                        !(clipAudioStream.ExtendedData is TSCodecTrueHD.TrueHdMetadata { IsBitDepthResolved: false } &&
+                          audioStream.ExtendedData is TSCodecTrueHD.TrueHdMetadata { IsBitDepthResolved: true }))
                     {
                         audioStream.ExtendedData = clipAudioStream.ExtendedData;
                     }

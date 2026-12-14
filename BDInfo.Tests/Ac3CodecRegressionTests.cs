@@ -161,6 +161,7 @@ public sealed class Ac3CodecRegressionTests
         Assert.Equal(640_000, stream.CoreStream.BitRate);
         Assert.Equal(-27, stream.CoreStream.DialNorm);
         Assert.Equal(coreBsid == 6 ? TSAudioMode.Extended : TSAudioMode.Unknown, stream.CoreStream.AudioMode);
+        Assert.Contains("(AC3 Core: 5.1", stream.Description);
     }
 
     [Fact]
@@ -360,8 +361,11 @@ public sealed class Ac3CodecRegressionTests
         TSCodecAC3.Scan(stream1, TestBufferHelper.CreateReadBuffer(BitWriter.Concat(atmosFrame, atmosFrame)), ref tag);
         Assert.True(stream1.IsInitialized);
         Assert.True(stream1.HasExtensions);
+        Assert.Equal(0, stream1.AtmosObjectCount); // Dummy all-zero OAMD is invalid; JOC joc_num_objects must not be used as fallback
+        Assert.Equal("5.1", stream1.ChannelDescription);
+        Assert.StartsWith("5.1 / 48 kHz", stream1.Description);
 
-        // Case 2: JOC (payload_id = 14) is the FIRST payload in the EMDF container
+        // Case 2: JOC (payload_id = 14) is the FIRST and ONLY payload in the EMDF container (no OAMD -> AtmosObjectCount stays 0)
         var firstJocEmdf = BuildEmdfContainer(
             (PayloadId: 14U, IncludeDurationAndGroup: false, PayloadBytes: BuildJocPayload(dmxConfigIdx: 0, numObjectsBits: 15, totalBytes: 32)));
         var firstJocFrame = BuildEac3Frame(
@@ -379,6 +383,8 @@ public sealed class Ac3CodecRegressionTests
         TSCodecAC3.Scan(stream2, TestBufferHelper.CreateReadBuffer(BitWriter.Concat(firstJocFrame, firstJocFrame)), ref tag);
         Assert.True(stream2.IsInitialized);
         Assert.True(stream2.HasExtensions);
+        Assert.Equal(0, stream2.AtmosObjectCount);
+        Assert.StartsWith("5.1 / 48 kHz", stream2.Description);
 
         // Case 3: EMDF container ends with payload_id = 0 (no JOC); bytes after EMDF that resemble payload 14 must NOT trigger Atmos
         var nonAtmosTail = BitWriter.Concat(
@@ -690,6 +696,182 @@ public sealed class Ac3CodecRegressionTests
         Assert.Contains("DD+ Embedded", splitEac3Stream.Description);
     }
 
+    [Fact]
+    public void Scan_Eac3OamdAndJocPayloads_ExtractsDynamicObjectsAcrossIndependentDependent3BlockAndPlaylistMerge()
+    {
+        string? tag = null;
+
+        // 1. Independent 5.1 DD+ Atmos with BOTH addbsi AND EMDF (OAMD Payload 11: 4-ch ISF + LFE-only bed + 11 objects = 16 elements;
+        // JOC Payload 14: 15 JOC objects). Must not short-circuit on addbsi and must prefer OAMD's 11 dynamic objects over JOC's 15!
+        var oamd11 = BuildOamdPayload(
+            totalObjects: 16,
+            dynObjectOnly: false,
+            lfeOnlyBed: true,
+            isfIndex: 0,
+            dynamicObjectCount: 11);
+        var emdf11 = BuildEmdfContainer(
+            (PayloadId: 11U, IncludeDurationAndGroup: false, PayloadBytes: oamd11),
+            (PayloadId: 14U, IncludeDurationAndGroup: false, PayloadBytes: BuildJocPayload(dmxConfigIdx: 0, numObjectsBits: 14, totalBytes: 32)));
+        var indepAtmos11 = BuildEac3Frame(
+            strmTyp: 0,
+            substreamId: 0,
+            frameSizeBytes: 3072, // 768 kbps
+            fscod: 0,
+            numBlksCodOrFscod2: 3,
+            acMod: 7,
+            lfeOn: true,
+            dialNorm: 27,
+            includeInfomdate: true,
+            addbsiPayload: [0x01, 16],
+            rawBodyAfterBsi: emdf11);
+
+        var indepStream = new TSAudioStream { StreamType = TSStreamType.AC3_PLUS_AUDIO };
+        TSCodecAC3.Scan(indepStream, TestBufferHelper.CreateReadBuffer(BitWriter.Concat(indepAtmos11, indepAtmos11)), ref tag);
+        Assert.True(indepStream.IsInitialized);
+        Assert.True(indepStream.HasExtensions);
+        Assert.Equal(11, indepStream.AtmosObjectCount);
+        Assert.Equal("5.1", indepStream.ChannelDescription);
+        Assert.Equal("Dolby Digital Plus/Atmos Audio", indepStream.CodecName);
+        Assert.Equal("5.1+11 objects / 48 kHz /   768 kbps / DN -27dB", indepStream.Description);
+
+        // 2. Blu-ray 7.1 DD+ Atmos (0x84 AC-3 5.1 core @ 640 kbps + E-AC-3 dependent substream @ 768 kbps with 5.1 bed + 10 dynamic objects)
+        // scanned through M2TS + CLPI + TSPlaylistFile.Initialize() merge!
+        var ac3Core = BuildAc3Frame(bsid: 8, srCode: 0, frameSizeCode: 36, acMod: 7, lfeOn: true, dialNorm: 27);
+        var oamd10 = BuildOamdPayload(
+            totalObjects: 16,
+            dynObjectOnly: false,
+            stdBedMask: 0x000F, // L/R (2) + C (1) + LFE (1) + Ls/Rs (2) = 6 bed elements
+            dynamicObjectCount: 10);
+        var depAtmos10 = BuildEac3Frame(
+            strmTyp: 1,
+            substreamId: 0,
+            frameSizeBytes: 3072, // 768 kbps
+            fscod: 0,
+            numBlksCodOrFscod2: 3,
+            acMod: 6,
+            lfeOn: false,
+            dialNorm: 27,
+            customChanMap: 0x0240,
+            includeInfomdate: true,
+            addbsiPayload: [0x01, 16],
+            rawBodyAfterBsi: BuildEmdfContainer(
+                (PayloadId: 11U, IncludeDurationAndGroup: false, PayloadBytes: oamd10),
+                (PayloadId: 14U, IncludeDurationAndGroup: false, PayloadBytes: BuildJocPayload(dmxConfigIdx: 1, numObjectsBits: 14, totalBytes: 32))));
+
+        var m2TS = new M2tsBuilder();
+        m2TS.AddPatPacket();
+        m2TS.AddPmtPacket((DefaultAudioPid, TSStreamType.AC3_PLUS_AUDIO, null));
+        m2TS.AddPcrPacket(90_000);
+        m2TS.AddAudioPes(DefaultAudioPid, BitWriter.Concat(ac3Core, depAtmos10), pts90k: 90_000);
+
+        var clpiBytes = new byte[96];
+        "HDMV0200"u8.CopyTo(clpiBytes);
+        BinaryPrimitives.WriteInt32BigEndian(clpiBytes.AsSpan(12, 4), 40);
+        BinaryPrimitives.WriteInt32BigEndian(clpiBytes.AsSpan(40, 4), 32);
+        var clipData = clpiBytes.AsSpan(44, 32);
+        clipData[8] = 1;
+        BinaryPrimitives.WriteUInt16BigEndian(clipData.Slice(10, 2), DefaultAudioPid);
+        clipData[12] = 9;
+        clipData[13] = (byte)TSStreamType.AC3_PLUS_AUDIO;
+        clipData[14] = ((byte)TSChannelLayout.CHANNELLAYOUT_COMBO << 4) | (byte)TSSampleRate.SAMPLERATE_48;
+        "eng"u8.CopyTo(clipData.Slice(15, 3));
+
+        var clipInfo = new TSStreamClipFile(new MemoryFileInfo("00020.CLPI", clpiBytes));
+        clipInfo.Scan();
+        var streamFile = new TSStreamFile(new MemoryFileInfo("00020.M2TS", m2TS.ToArray()));
+        var clip = new TSStreamClip(streamFile, clipInfo) { Name = "00020.M2TS", TimeIn = 0.0, TimeOut = 1.0, Length = 1.0 };
+        var probePlaylist = new TSPlaylistFile(null!, "00020.MPLS", [clip]);
+        streamFile.Scan([probePlaylist], isFullScan: false);
+
+        var mergedPlaylist = new TSPlaylistFile(null!, "00020.MPLS", [clip]);
+        mergedPlaylist.Initialize();
+        var plDdPlusAtmos = Assert.IsType<TSAudioStream>(mergedPlaylist.Streams[DefaultAudioPid]);
+        Assert.Equal("Dolby Digital Plus/Atmos Audio", plDdPlusAtmos.CodecName);
+        Assert.Equal("7.1", plDdPlusAtmos.ChannelDescription);
+        Assert.Equal(10, plDdPlusAtmos.AtmosObjectCount);
+        Assert.Equal(
+            "7.1+10 objects / 48 kHz /  1408 kbps / DN -27dB (AC3 Core: 5.1 / 48 kHz /   640 kbps / DN -27dB)",
+            plDdPlusAtmos.Description);
+
+        // 3. 2x3-block independent syncframes where block 0 has addbsi-only (0 objects) and block 3 has JOC before OAMD (13 objects),
+        // negative validation rejecting OAMD totalObjects > 16 per ETSI TS 103 420 §8.3.2.2, and static bed-only OAMD (0 objects).
+        var block0AddbsiOnly = BuildEac3Frame(
+            strmTyp: 0,
+            substreamId: 0,
+            frameSizeBytes: 1536,
+            fscod: 0,
+            numBlksCodOrFscod2: 2, // 3 blocks
+            acMod: 7,
+            lfeOn: true,
+            dialNorm: 27,
+            addbsiPayload: [0x01, 16]);
+        var oamdDyn13 = BuildOamdPayload(totalObjects: 14, dynObjectOnly: true, lfePresentForDynOnly: true);
+        var block3JocThenOamd = BuildEac3Frame(
+            strmTyp: 0,
+            substreamId: 0,
+            frameSizeBytes: 1536,
+            fscod: 0,
+            numBlksCodOrFscod2: 2,
+            acMod: 7,
+            lfeOn: true,
+            dialNorm: 27,
+            addbsiPayload: [0x01, 14],
+            rawBodyAfterBsi: BuildEmdfContainer(
+                (PayloadId: 14U, IncludeDurationAndGroup: false, PayloadBytes: BuildJocPayload(dmxConfigIdx: 0, numObjectsBits: 12, totalBytes: 32)),
+                (PayloadId: 11U, IncludeDurationAndGroup: false, PayloadBytes: oamdDyn13)));
+
+        var threeBlockStream = new TSAudioStream { StreamType = TSStreamType.AC3_PLUS_AUDIO };
+        TSCodecAC3.Scan(threeBlockStream, TestBufferHelper.CreateReadBuffer(BitWriter.Concat(block0AddbsiOnly, block3JocThenOamd)), ref tag);
+        Assert.True(threeBlockStream.IsInitialized);
+        Assert.Equal(13, threeBlockStream.AtmosObjectCount);
+        Assert.StartsWith("5.1+13 objects / 48 kHz", threeBlockStream.Description);
+
+        var oamdInvalidOver16 = BuildOamdPayload(
+            totalObjects: 34, // Exceeds 16-element ETSI TS 103 420 §8.3.2.2 limit -> must be rejected!
+            dynObjectOnly: false,
+            stdBedMask: 0x003F,
+            dynamicObjectCount: 24);
+        var extObjFrame = BuildEac3Frame(
+            strmTyp: 0,
+            substreamId: 0,
+            frameSizeBytes: 1536,
+            fscod: 0,
+            numBlksCodOrFscod2: 3,
+            acMod: 7,
+            lfeOn: true,
+            dialNorm: 27,
+            rawBodyAfterBsi: BuildEmdfContainer(
+                (PayloadId: 11U, IncludeDurationAndGroup: false, PayloadBytes: oamdInvalidOver16),
+                (PayloadId: 14U, IncludeDurationAndGroup: false, PayloadBytes: BuildJocPayload(dmxConfigIdx: 0, numObjectsBits: 15, totalBytes: 32))));
+        var extObjStream = new TSAudioStream { StreamType = TSStreamType.AC3_PLUS_AUDIO };
+        TSCodecAC3.Scan(extObjStream, TestBufferHelper.CreateReadBuffer(BitWriter.Concat(extObjFrame, extObjFrame)), ref tag);
+        Assert.True(extObjStream.HasExtensions);
+        Assert.Equal(0, extObjStream.AtmosObjectCount);
+        Assert.StartsWith("5.1 / 48 kHz", extObjStream.Description);
+
+        var oamdStaticBedOnly = BuildOamdPayload(
+            totalObjects: 10,
+            dynObjectOnly: false,
+            stdBedMask: 0x003F); // 9.1 static bed, 0 dynamic objects
+        var staticBedFrame = BuildEac3Frame(
+            strmTyp: 0,
+            substreamId: 0,
+            frameSizeBytes: 1536,
+            fscod: 0,
+            numBlksCodOrFscod2: 3,
+            acMod: 7,
+            lfeOn: true,
+            dialNorm: 27,
+            rawBodyAfterBsi: BuildEmdfContainer(
+                (PayloadId: 11U, IncludeDurationAndGroup: false, PayloadBytes: oamdStaticBedOnly),
+                (PayloadId: 14U, IncludeDurationAndGroup: false, PayloadBytes: BuildJocPayload(dmxConfigIdx: 0, numObjectsBits: 8, totalBytes: 32))));
+        var staticBedStream = new TSAudioStream { StreamType = TSStreamType.AC3_PLUS_AUDIO };
+        TSCodecAC3.Scan(staticBedStream, TestBufferHelper.CreateReadBuffer(BitWriter.Concat(staticBedFrame, staticBedFrame)), ref tag);
+        Assert.True(staticBedStream.HasExtensions);
+        Assert.Equal(0, staticBedStream.AtmosObjectCount);
+        Assert.Equal("5.1 / 48 kHz /   384 kbps / DN -27dB", staticBedStream.Description);
+    }
+
     internal static byte[] BuildAc3Frame(
         byte bsid,
         byte srCode,
@@ -934,6 +1116,86 @@ public sealed class Ac3CodecRegressionTests
         wrapper.WriteBits((ulong)bodyBytes.Length, 16);
         wrapper.WriteBytes(bodyBytes);
         return wrapper.ToArray();
+    }
+
+    internal static byte[] BuildOamdPayload(
+        int totalObjects,
+        bool dynObjectOnly,
+        bool lfePresentForDynOnly = true,
+        ushort? stdBedMask = null,
+        bool lfeOnlyBed = false,
+        byte? isfIndex = null,
+        int? dynamicObjectCount = null)
+    {
+        var writer = new BitWriter();
+        writer.WriteBits(0, 2); // oa_md_version_bits = 0
+        if (totalObjects <= 31)
+        {
+            writer.WriteBits((ulong)(totalObjects - 1), 5);
+        }
+        else
+        {
+            writer.WriteBits(0x1F, 5);
+            writer.WriteBits((ulong)(totalObjects - 32), 7);
+        }
+
+        writer.WriteBit(dynObjectOnly);
+        if (dynObjectOnly)
+        {
+            writer.WriteBit(lfePresentForDynOnly);
+        }
+        else
+        {
+            var contentDesc = 0UL;
+            if (stdBedMask.HasValue || lfeOnlyBed)
+            {
+                contentDesc |= 0x1UL;
+            }
+
+            if (isfIndex.HasValue)
+            {
+                contentDesc |= 0x2UL;
+            }
+
+            if (dynamicObjectCount.HasValue)
+            {
+                contentDesc |= 0x4UL;
+            }
+
+            writer.WriteBits(contentDesc, 4);
+
+            if (lfeOnlyBed)
+            {
+                writer.WriteBit(false); // b_bed_chan_distribute
+                writer.WriteBit(false); // b_multiple_bed_instances_present
+                writer.WriteBit(true);  // b_lfe_only
+            }
+            else if (stdBedMask is { } bedMask)
+            {
+                writer.WriteBit(false); // b_bed_chan_distribute
+                writer.WriteBit(false); // b_multiple_bed_instances_present
+                writer.WriteBit(false); // b_lfe_only
+                writer.WriteBit(true);  // b_standard_chan_assign
+                writer.WriteBits(bedMask, 10);
+            }
+
+            if (isfIndex is { } isf)
+            {
+                writer.WriteBits(isf, 3);
+            }
+
+            if (dynamicObjectCount is { } dynCount)
+            {
+                writer.WriteBits((ulong)(dynCount - 1), 5);
+            }
+        }
+
+        while ((writer.BitLength & 7) != 0)
+        {
+            writer.WriteBit(false);
+        }
+
+        return writer.ToArray();
     }
 
     internal static byte[] BuildJocPayload(
