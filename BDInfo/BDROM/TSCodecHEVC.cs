@@ -1038,11 +1038,13 @@ public static class TSCodecHEVC
         if (depth > 0 || rawPayload.Length < 3)
             return;
 
-        // Single-track dual-layer UNSPEC63 wraps an inner EL HEVC NAL unit (optionally prefixed by a start code).
+        // Single-track dual-layer UNSPEC63 wraps an inner EL HEVC NAL unit (optionally prefixed by a raw or escaped start code).
         var inner = rawPayload switch
         {
             [0x00, 0x00, 0x01, ..] when rawPayload.Length >= 6 => rawPayload[3..],
             [0x00, 0x00, 0x00, 0x01, ..] when rawPayload.Length >= 7 => rawPayload[4..],
+            [0x00, 0x00, 0x03, 0x01, ..] when rawPayload.Length >= 7 => rawPayload[4..],
+            [0x00, 0x00, 0x03, 0x00, 0x01, ..] when rawPayload.Length >= 8 => rawPayload[5..],
             _ => rawPayload
         };
 

@@ -1,0 +1,43 @@
+# BDInfo Repeatability Test Configuration
+# Override this file path via the BDINFO_REPEATABILITY_CONFIG environment variable:
+#   dotnet test BDInfo.Tests/BDInfo.Tests.csproj --filter RepeatabilityTests -e BDINFO_REPEATABILITY_CONFIG="D:\path\to\custom.toml"
+
+# 1. BDInfo GUI Application Configuration (Settings Window)
+[app_config]
+stream_sizes_hr = true
+generate_stream_diagnostics = true
+extended_stream_diagnostics = true
+generate_text_summary = true
+autosave_report = false
+keep_stream_order = true
+filter_looping_playlists = true
+filter_short_playlists = true
+filter_short_playlists_value = 20
+use_image_prefix = true
+use_image_prefix_value = "video-"
+enable_ssif = true
+display_chapter_count = false
+theme = "System"
+
+# 2. Repeatability Test Configuration
+# Automatically creates two subfolders inside output_path:
+#   - references : automatically generated baseline reports and SVG graphs created on first run
+#   - temp       : temporarily generated reports and SVG graphs used for comparison on each run
+[test_config]
+output_path = "repeatability_output"
+
+# 3. Source Disc Sections (add one [[sources]] block per Blu-ray folder or ISO image)
+# On the first run, leave reference_* empty ("") or omit them; the test will automatically
+# generate the baseline files under <output_path>/references and update this TOML file in place.
+#
+# [[sources]]
+# name = "sample_disc"
+# input = 'D:\BD\SampleDisc_or_Image.iso'
+# reference_short = ""
+# reference_full = ""
+# reference_graph_bitrate_1s = ""
+# reference_graph_bitrate_5s = ""
+# reference_graph_bitrate_10s = ""
+# reference_graph_frame_size = ""
+# reference_graph_frame_type_count = ""
+# reference_graph_frame_type_size = ""

@@ -44,6 +44,7 @@ public class ChartWindowViewModel : ViewModelBase
     private PlotModel _plotViewModel;
     private PlotController _plotController;
     private string _defaultFileName = string.Empty;
+    internal string DefaultFileName => _defaultFileName;
     private string _windowTitle = "Chart";
     private string _statusText = string.Empty;
     private string _unitText = string.Empty;
@@ -1010,16 +1011,15 @@ public class ChartWindowViewModel : ViewModelBase
             stream.SetLength(0);
         }
 
-        try
+        if (isSvg)
         {
-            ApplyTheme(PlotViewModel, darkTheme: false, forExport: true);
-
-            if (isSvg)
+            ExportSvg(stream);
+        }
+        else
+        {
+            try
             {
-                OxyPlot.SvgExporter.Export(PlotViewModel, stream, 1280, 720, isDocument: true);
-            }
-            else
-            {
+                ApplyTheme(PlotViewModel, darkTheme: false, forExport: true);
                 var pngExporter = new OxyPlot.Avalonia.PngExporter
                 {
                     Width = 1280,
@@ -1028,11 +1028,39 @@ public class ChartWindowViewModel : ViewModelBase
                 };
                 pngExporter.Export(PlotViewModel, stream);
             }
+            finally
+            {
+                ApplyTheme(PlotViewModel, IsDarkThemeActive(), forExport: false);
+                PlotViewModel.InvalidatePlot(false);
+            }
+        }
+    }
+
+    internal void ExportSvg(Stream stream, double width = 1280, double height = 720)
+    {
+        if (PlotViewModel == null)
+        {
+            throw new InvalidOperationException("Chart PlotViewModel has not been initialized.");
+        }
+
+        try
+        {
+            ApplyTheme(PlotViewModel, darkTheme: false, forExport: true);
+            OxyPlot.SvgExporter.Export(PlotViewModel, stream, width, height, isDocument: true);
         }
         finally
         {
             ApplyTheme(PlotViewModel, IsDarkThemeActive(), forExport: false);
             PlotViewModel.InvalidatePlot(false);
         }
+    }
+
+    internal string ExportToSvgString(double width = 1280, double height = 720)
+    {
+        using var ms = new MemoryStream();
+        ExportSvg(ms, width, height);
+        ms.Position = 0;
+        using var reader = new StreamReader(ms, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
     }
 }

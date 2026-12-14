@@ -55,11 +55,13 @@ public class ScanBDROMResult
     public Dictionary<string, Exception> FileExceptions = new();
 }
 
-public class MainWindowViewModel : ViewModelBase
+public class MainWindowViewModel : ViewModelBase, IDisposable
 {
     public ReactiveCommand<RxVoid, RxVoid> OpenReportWindow { get; }
 
     private BDROM _bdRom;
+    internal BDROM BdRom => _bdRom;
+    internal ScanBDROMResult ScanResult => _scanResult;
     public bool IsImage { get; set; }
 
     private bool _popupVisible;
@@ -436,6 +438,7 @@ public class MainWindowViewModel : ViewModelBase
     public void InitBDRom(string path)
     {
         IsPopupVisible = true;
+        _scanResult = new ScanBDROMResult();
 
         PlaylistFiles.Clear();
         StreamFiles.Clear();
@@ -450,10 +453,48 @@ public class MainWindowViewModel : ViewModelBase
         _initBDROMWorker.RunWorkerAsync(path);
     }
 
+    internal void LoadFolder(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
+        {
+            throw new DirectoryNotFoundException($"Blu-ray folder not found: '{folderPath}'.");
+        }
+
+        IsImage = false;
+        LoadSourceSynchronously(folderPath);
+    }
+
+    internal void LoadIso(string isoPath)
+    {
+        if (string.IsNullOrWhiteSpace(isoPath) || !File.Exists(isoPath))
+        {
+            throw new FileNotFoundException($"Blu-ray ISO image not found: '{isoPath}'.", isoPath);
+        }
+
+        IsImage = true;
+        Folder = isoPath;
+        LoadSourceSynchronously(isoPath);
+    }
+
+    private void LoadSourceSynchronously(string path)
+    {
+        _scanResult = new ScanBDROMResult();
+        PlaylistFiles.Clear();
+        StreamFiles.Clear();
+        Streams.Clear();
+
+        _bdRom?.Dispose();
+        _bdRom = new BDROM(path);
+        _bdRom.Scan();
+
+        PopulateDiscSummaryAndPlaylists();
+    }
+
     private void InitBDROMWork(object sender, DoWorkEventArgs e)
     {
         try
         {
+            _bdRom?.Dispose();
             _bdRom = new BDROM((string)e.Argument);
             _bdRom.PlaylistFileScanError += BdRomPlaylistFileScanError;
             _bdRom.StreamFileScanError += BdRomStreamFileScanError;
@@ -532,6 +573,11 @@ public class MainWindowViewModel : ViewModelBase
             return;
         }
 
+        PopulateDiscSummaryAndPlaylists();
+    }
+
+    private void PopulateDiscSummaryAndPlaylists()
+    {
         DiscSummary = string.Empty;
 
         if (!string.IsNullOrEmpty(_bdRom.DiscTitle))
@@ -755,6 +801,49 @@ public class MainWindowViewModel : ViewModelBase
 
         ScanProgress = 0;
 
+        var streamFiles = CollectStreamFilesForScan();
+
+        _abortScan = false;
+        _scanBDROMWorker = new BackgroundWorker();
+        _scanBDROMWorker.WorkerReportsProgress = true;
+        _scanBDROMWorker.WorkerSupportsCancellation = true;
+        _scanBDROMWorker.DoWork += ScanBDROMWork;
+        _scanBDROMWorker.ProgressChanged += ScanBDROMProgress;
+        _scanBDROMWorker.RunWorkerCompleted += ScanBDROMCompleted;
+        _scanBDROMWorker.RunWorkerAsync(streamFiles);
+    }
+
+    internal void RunFullScan()
+    {
+        if (_bdRom == null)
+        {
+            throw new InvalidOperationException("BDROM has not been initialized.");
+        }
+
+        _abortScan = false;
+        var streamFiles = CollectStreamFilesForScan();
+        ExecuteFullScanCore(streamFiles, useProgressTimer: false);
+        UpdateSubtitleChapterCount();
+        UpdatePlaylistBitrates();
+
+        if (_scanResult.ScanException != null)
+        {
+            throw new InvalidOperationException(
+                $"Full BDROM scan failed: {_scanResult.ScanException.Message}",
+                _scanResult.ScanException);
+        }
+
+        if (_scanResult.FileExceptions.Count > 0)
+        {
+            var first = _scanResult.FileExceptions.First();
+            throw new InvalidOperationException(
+                $"Full BDROM scan encountered file error in '{first.Key}': {first.Value.Message}",
+                first.Value);
+        }
+    }
+
+    private List<TSStreamFile> CollectStreamFilesForScan()
+    {
         var streamFiles = new List<TSStreamFile>();
         if (!PlaylistFiles.Any(item => item.IsChecked))
         {
@@ -776,26 +865,30 @@ public class MainWindowViewModel : ViewModelBase
             }
         }
 
-        _abortScan = false;
-        _scanBDROMWorker = new BackgroundWorker();
-        _scanBDROMWorker.WorkerReportsProgress = true;
-        _scanBDROMWorker.WorkerSupportsCancellation = true;
-        _scanBDROMWorker.DoWork += ScanBDROMWork;
-        _scanBDROMWorker.ProgressChanged += ScanBDROMProgress;
-        _scanBDROMWorker.RunWorkerCompleted += ScanBDROMCompleted;
-        _scanBDROMWorker.RunWorkerAsync(streamFiles);
-
+        return streamFiles;
     }
 
     private void ScanBDROMWork(object sender, DoWorkEventArgs e)
+    {
+        ExecuteFullScanCore((List<TSStreamFile>)e.Argument, useProgressTimer: true);
+    }
+
+    private void ExecuteFullScanCore(List<TSStreamFile> streamFiles, bool useProgressTimer)
     {
         _scanResult = new ScanBDROMResult { ScanException = new Exception("Scan is still running.") };
         Timer timer = null;
 
         try
         {
-            var streamFiles = (List<TSStreamFile>)e.Argument;
             var scanState = new ScanBDROMState();
+            if (_bdRom is { PlaylistFiles.Values: { } })
+            {
+                foreach (var playlist in _bdRom.PlaylistFiles.Values)
+                {
+                    playlist.ClearBitrates();
+                }
+            }
+
             foreach (var streamFile in streamFiles!)
             {
                 var streamFileName = streamFile.Name;
@@ -807,7 +900,7 @@ public class MainWindowViewModel : ViewModelBase
                 }
                 else
                 {
-                    if (streamFile.FileInfo != null) 
+                    if (streamFile.FileInfo != null)
                         scanState.TotalBytes += streamFile.FileInfo.Length;
                 }
 
@@ -820,8 +913,6 @@ public class MainWindowViewModel : ViewModelBase
 
                 foreach (var playlist in _bdRom.PlaylistFiles.Values)
                 {
-                    playlist.ClearBitrates();
-
                     foreach (var clip in playlist.StreamClips.Where(clip => clip.Name == streamFileName)
                                  .Where(_ => !scanState.PlaylistMap[streamFileName].Contains(playlist)))
                     {
@@ -830,11 +921,15 @@ public class MainWindowViewModel : ViewModelBase
                 }
             }
 
-            timer = new Timer(ScanBDROMEvent, scanState, 500, 100);
+            if (useProgressTimer)
+            {
+                timer = new Timer(ScanBDROMEvent, scanState, 500, 100);
+            }
 
             foreach (var streamFile in streamFiles)
             {
                 scanState.StreamFile = streamFile;
+                scanState.Exception = null;
 
                 var thread = new Thread(ScanBDROMThread);
                 thread.Start(scanState);
@@ -861,7 +956,7 @@ public class MainWindowViewModel : ViewModelBase
         }
         finally
         {
-            timer.Dispose();
+            timer?.Dispose();
         }
     }
 
@@ -1083,9 +1178,13 @@ public class MainWindowViewModel : ViewModelBase
         }
     }
 
-    private async Task OpenReportWindowImpl()
+    internal List<TSPlaylistFile> GetReportPlaylists()
     {
         List<TSPlaylistFile> playlists = new();
+        if (_bdRom == null)
+        {
+            return playlists;
+        }
 
         var source = PlaylistFiles.Any(item => item.IsChecked)
             ? PlaylistFiles.Where(item => item.IsChecked)
@@ -1097,11 +1196,28 @@ public class MainWindowViewModel : ViewModelBase
                 playlists.Add(value);
         }
 
+        return playlists;
+    }
+
+    internal ReportWindowViewModel CreateReportViewModel() =>
+        new(_bdRom, GetReportPlaylists(), _scanResult);
+
+    private async Task OpenReportWindowImpl()
+    {
+        var playlists = GetReportPlaylists();
+
         var reportWindow = new ReportWindow(MainWindow.Instance.Position)
         {
             DataContext = new ReportWindowViewModel(_bdRom, playlists, _scanResult)
         };
 
         await reportWindow.ShowDialog(MainWindow.Instance);
+    }
+
+    public void Dispose()
+    {
+        _bdRom?.Dispose();
+        _bdRom = null;
+        GC.SuppressFinalize(this);
     }
 }

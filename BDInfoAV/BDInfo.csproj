@@ -118,6 +118,9 @@
         <PackageReference Include="ReactiveUI.Avalonia" Version="12.1.9" />
     </ItemGroup>
     <ItemGroup>
+        <InternalsVisibleTo Include="BDInfo.Tests" />
+    </ItemGroup>
+    <ItemGroup>
         <ProjectReference Include="..\BDInfo\BDInfoLib.csproj" />
     </ItemGroup>
 </Project>

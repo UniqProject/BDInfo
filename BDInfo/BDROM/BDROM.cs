@@ -23,8 +23,11 @@ using DiscUtils.Udf;
 
 namespace BDInfoLib.BDROM;
 
-public class BDROM
+public class BDROM : IDisposable
 {
+    private readonly Stream _isoStream;
+    private readonly UdfReader _cdReader;
+
     public IDirectoryInfo DirectoryRoot;
     public IDirectoryInfo DirectoryBDMV;
 
@@ -79,9 +82,9 @@ public class BDROM
             tempPath = IO.DirectoryInfo.FromDirectoryName(pathInfo.FullName);
         else
         {
-            Stream fileStream = File.OpenRead(pathInfo.FullName);
-            var cdReader = new UdfReader(fileStream);
-            tempPath = DiscDirectoryInfo.FromImage(cdReader, "BDMV");
+            _isoStream = File.OpenRead(pathInfo.FullName);
+            _cdReader = new UdfReader(_isoStream);
+            tempPath = DiscDirectoryInfo.FromImage(_cdReader, "BDMV");
         }
         DirectoryBDMV = GetDirectoryBDMV(tempPath);
 
@@ -445,5 +448,12 @@ public class BDROM
 
         var indexVer = ToolBox.ReadString(buffer, count, ref pos);
         IsUHD = indexVer == "INDX0300";
+    }
+
+    public void Dispose()
+    {
+        _cdReader?.Dispose();
+        _isoStream?.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

@@ -107,6 +107,10 @@
     </ItemGroup>
 
     <ItemGroup>
+        <InternalsVisibleTo Include="BDInfo.Tests" />
+    </ItemGroup>
+
+    <ItemGroup>
         <PackageReference Include="DiscUtils.Udf" Version="0.16.13" />
         <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     </ItemGroup>
