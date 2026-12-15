@@ -787,15 +787,23 @@ public class TSPlaylistFile
                     {
                         audioStream.AudioMode = clipAudioStream.AudioMode;
                     }
-                    if (!clipAudioStream.HasExtensions.Equals(audioStream.HasExtensions))
+                    if (clipAudioStream.HasExtensions)
                     {
-                        audioStream.HasExtensions = clipAudioStream.HasExtensions;
+                        audioStream.HasExtensions = true;
                     }
                     if (!Equals(clipAudioStream.ExtendedData, audioStream.ExtendedData) &&
                         !(clipAudioStream.ExtendedData is TSCodecTrueHD.TrueHdMetadata { IsBitDepthResolved: false } &&
                           audioStream.ExtendedData is TSCodecTrueHD.TrueHdMetadata { IsBitDepthResolved: true }))
                     {
-                        audioStream.ExtendedData = clipAudioStream.ExtendedData;
+                        if (audioStream.ExtendedData is TSCodecDTSHD.DtsHdMetadata existingDtsHd &&
+                            clipAudioStream.ExtendedData is TSCodecDTSHD.DtsHdMetadata incomingDtsHd)
+                        {
+                            audioStream.ExtendedData = TSCodecDTSHD.MergeMetadata(existingDtsHd, incomingDtsHd);
+                        }
+                        else
+                        {
+                            audioStream.ExtendedData = clipAudioStream.ExtendedData;
+                        }
                     }
                     if (clipAudioStream.CoreStream != null)
                     {

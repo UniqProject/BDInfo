@@ -226,4 +226,110 @@ public sealed class CodecBoundaryFuzzRegressionTests
             Assert.False(stream.HasExtensions);
         }
     }
+
+    [Fact]
+    public void DtsAndDtsHd_TruncatedPrefixesUnalignedOffsetsAndMaliciousHeaders_NeverThrowOrInitializeCorruptState()
+    {
+        var dtsCore = DtsCodecRegressionTests.BuildDtsCoreFrame(
+            amode: 9,
+            srCode: 13,
+            rateCode: 24,
+            lfeFlag: 1,
+            pcmRes: 6,
+            vernum: 6,
+            rawDialNorm: 11,
+            crcPresent: true,
+            extAudioPresent: true,
+            extAudioId: 0,
+            extensionPayload: DtsCodecRegressionTests.BuildCoreXChExtension(96));
+        var xllImax = DtsCodecRegressionTests.BuildXllFrame(
+            sampleRateIndex: 12,
+            bitResolution: 24,
+            channelsInSet: 8,
+            chMask: 0x01BF,
+            bandPayload: new byte[48],
+            trailingExtraData: DtsCodecRegressionTests.BuildAlternateDtsXExtension(TSCodecDTSHD.SyncWordDtsXImax0));
+        var exss = DtsCodecRegressionTests.BuildExssFrame(
+            sampleRateIndex: 12,
+            bitResolution: 24,
+            totalChannels: 8,
+            spkrMask: 0x004F,
+            extensionMask: TSCodecDTSHD.DtsExtensionMask.CssCore | TSCodecDTSHD.DtsExtensionMask.ExssXll,
+            assetPayload: xllImax);
+
+        var combined = BitWriter.Concat([0x7F, 0xFE, 0x64, 0x58], dtsCore, exss);
+
+        // Sweep every prefix length across DTS_AUDIO, DTS_HD_AUDIO, DTS_HD_MASTER_AUDIO, and DTS_HD_SECONDARY_AUDIO.
+        TSStreamType[] dtsTypes =
+        [
+            TSStreamType.DTS_AUDIO,
+            TSStreamType.DTS_HD_AUDIO,
+            TSStreamType.DTS_HD_MASTER_AUDIO,
+            TSStreamType.DTS_HD_SECONDARY_AUDIO
+        ];
+
+        for (var len = 0; len <= combined.Length; len += len < 180 ? 1 : 11)
+        {
+            foreach (var streamType in dtsTypes)
+            {
+                var stream = new TSAudioStream { PID = 0x1100, StreamType = streamType };
+                var buffer = TestBufferHelper.CreateReadBuffer(combined.AsSpan(0, len));
+                string? tag = null;
+                if (streamType == TSStreamType.DTS_AUDIO)
+                {
+                    TSCodecDTS.Scan(stream, buffer, 0, ref tag);
+                    Assert.InRange(buffer.Position, 0, buffer.Length);
+                    TSCodecDTS.CompleteStreamAtEof(stream);
+                }
+                else
+                {
+                    TSCodecDTSHD.Scan(stream, buffer, 0, ref tag);
+                    Assert.InRange(buffer.Position, 0, buffer.Length);
+                    TSCodecDTSHD.CompleteStreamAtEof(stream);
+                }
+
+                if (stream.IsInitialized)
+                {
+                    Assert.True(stream.SampleRate > 0);
+                    Assert.True(stream.ChannelCount > 0);
+                    Assert.True(stream.BitDepth > 0);
+                }
+            }
+        }
+
+        // Sweep malicious syncwords followed by all-0xFF / bad-CRC bytes: must never throw, exceed bounds, or initialize.
+        var malicious = new byte[128];
+        malicious.AsSpan().Fill(0xFF);
+        malicious[0] = 0x7F;
+        malicious[1] = 0xFE;
+        malicious[2] = 0x80;
+        malicious[3] = 0x01;
+        malicious[32] = 0x64;
+        malicious[33] = 0x58;
+        malicious[34] = 0x20;
+        malicious[35] = 0x25;
+        malicious[64] = 0x41;
+        malicious[65] = 0xA2;
+        malicious[66] = 0x95;
+        malicious[67] = 0x47;
+
+        for (var len = 0; len <= malicious.Length; len++)
+        {
+            var coreStream = new TSAudioStream { PID = 0x1100, StreamType = TSStreamType.DTS_AUDIO };
+            var coreBuf = TestBufferHelper.CreateReadBuffer(malicious.AsSpan(0, len));
+            string? tag1 = null;
+            TSCodecDTS.Scan(coreStream, coreBuf, 0, ref tag1);
+            Assert.InRange(coreBuf.Position, 0, coreBuf.Length);
+            Assert.False(coreStream.IsInitialized);
+
+            var hdStream = new TSAudioStream { PID = 0x1100, StreamType = TSStreamType.DTS_HD_MASTER_AUDIO };
+            var hdBuf = TestBufferHelper.CreateReadBuffer(malicious.AsSpan(0, len));
+            string? tag2 = null;
+            TSCodecDTSHD.Scan(hdStream, hdBuf, 0, ref tag2);
+            Assert.InRange(hdBuf.Position, 0, hdBuf.Length);
+            Assert.False(hdStream.IsInitialized);
+            Assert.False(hdStream.HasExtensions);
+            Assert.Null(hdStream.CoreStream);
+        }
+    }
 }

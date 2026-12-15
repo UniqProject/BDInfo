@@ -287,6 +287,7 @@ public class TSStreamFile
             case TSStreamType.DTS_AUDIO:
                 TSCodecDTS.Scan(
                     (TSAudioStream)stream, buffer, bitrate, ref streamState.StreamTag);
+                SyncDtsMetadata((TSAudioStream)stream);
                 break;
 
             case TSStreamType.DTS_HD_AUDIO:
@@ -294,6 +295,7 @@ public class TSStreamFile
             case TSStreamType.DTS_HD_SECONDARY_AUDIO:
                 TSCodecDTSHD.Scan(
                     (TSAudioStream)stream, buffer, bitrate, ref streamState.StreamTag);
+                SyncDtsHdMetadata((TSAudioStream)stream);
                 break;
 
             case TSStreamType.PRESENTATION_GRAPHICS:
@@ -332,6 +334,18 @@ public class TSStreamFile
                 TSCodecTrueHD.NeedsBitDepthResolution(trueHdStream) &&
                 _streamStates.TryGetValue(trueHdStream.PID, out var thdState) &&
                 thdState.TransferCount < TSCodecTrueHD.MaxQuickScanBitDepthPesPackets)
+            {
+                return false;
+            }
+            if (!isFullScan &&
+                !isEndOfStream &&
+                finishedStream is TSAudioStream
+                {
+                    StreamType: TSStreamType.DTS_HD_MASTER_AUDIO or TSStreamType.DTS_HD_AUDIO
+                } dtsHdStream &&
+                TSCodecDTSHD.NeedsQuickScanPresentationMetadata(
+                    dtsHdStream,
+                    _streamStates.TryGetValue(dtsHdStream.PID, out var dtsHdState) ? dtsHdState.TransferCount : 0))
             {
                 return false;
             }
@@ -1064,7 +1078,12 @@ public class TSStreamFile
                                     stream.IsVideoStream ||
                                     stream.IsGraphicsStream ||
                                     (stream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } trueHdAudio &&
-                                     TSCodecTrueHD.NeedsBitDepthResolution(trueHdAudio)))
+                                     TSCodecTrueHD.NeedsBitDepthResolution(trueHdAudio)) ||
+                                    (stream is TSAudioStream
+                                     {
+                                         StreamType: TSStreamType.DTS_HD_MASTER_AUDIO or TSStreamType.DTS_HD_AUDIO
+                                     } dtsHdAudio &&
+                                     TSCodecDTSHD.NeedsPresentationMetadata(dtsHdAudio, isFullScan, streamState.TransferCount)))
                                 {
                                     streamState.StreamBuffer.Add(
                                         buffer, i, offset);
@@ -1543,6 +1562,18 @@ public class TSStreamFile
                     case TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO, IsInitialized: false } trueHdStream:
                         TSCodecTrueHD.CompleteStreamAtEof(trueHdStream);
                         break;
+                    case TSAudioStream { StreamType: TSStreamType.DTS_AUDIO, IsInitialized: false } dtsStream:
+                        TSCodecDTS.CompleteStreamAtEof(dtsStream);
+                        break;
+                    case TSAudioStream
+                    {
+                        StreamType: TSStreamType.DTS_HD_AUDIO
+                            or TSStreamType.DTS_HD_MASTER_AUDIO
+                            or TSStreamType.DTS_HD_SECONDARY_AUDIO,
+                        IsInitialized: false
+                    } dtsHdStream:
+                        TSCodecDTSHD.CompleteStreamAtEof(dtsHdStream);
+                        break;
                 }
             }
 
@@ -1563,6 +1594,8 @@ public class TSStreamFile
             SyncAvcMetadata();
             SyncHevcMetadata();
             SyncTrueHdMetadata();
+            SyncDtsMetadata();
+            SyncDtsHdMetadata();
         }
         catch (ThreadInterruptedException)
         {
@@ -1739,6 +1772,125 @@ public class TSStreamFile
                     angleStream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } angleAudio)
                 {
                     TSCodecTrueHD.SyncToPlaylistStream(clipAudio, angleAudio);
+                }
+            }
+        }
+    }
+
+    private void SyncDtsMetadata(TSAudioStream singleStream = null)
+    {
+        if (_playlists == null)
+        {
+            return;
+        }
+
+        if (singleStream != null)
+        {
+            SyncDtsStreamToPlaylists(singleStream);
+            return;
+        }
+
+        foreach (var stream in Streams.Values)
+        {
+            if (stream is TSAudioStream { StreamType: TSStreamType.DTS_AUDIO } clipAudio)
+            {
+                SyncDtsStreamToPlaylists(clipAudio);
+            }
+        }
+    }
+
+    private void SyncDtsStreamToPlaylists(TSAudioStream clipAudio)
+    {
+        if (clipAudio is not { StreamType: TSStreamType.DTS_AUDIO, IsInitialized: true })
+        {
+            return;
+        }
+
+        foreach (var playlist in _playlists)
+        {
+            if (playlist == null)
+            {
+                continue;
+            }
+
+            if (playlist.Streams.TryGetValue(clipAudio.PID, out var playlistStream) &&
+                playlistStream is TSAudioStream { StreamType: TSStreamType.DTS_AUDIO } playlistAudio)
+            {
+                TSCodecDTS.SyncToPlaylistStream(clipAudio, playlistAudio);
+            }
+
+            foreach (var angleDict in playlist.AngleStreams)
+            {
+                if (angleDict.TryGetValue(clipAudio.PID, out var angleStream) &&
+                    angleStream is TSAudioStream { StreamType: TSStreamType.DTS_AUDIO } angleAudio)
+                {
+                    TSCodecDTS.SyncToPlaylistStream(clipAudio, angleAudio);
+                }
+            }
+        }
+    }
+
+    private void SyncDtsHdMetadata(TSAudioStream singleStream = null)
+    {
+        if (_playlists == null)
+        {
+            return;
+        }
+
+        if (singleStream != null)
+        {
+            SyncDtsHdStreamToPlaylists(singleStream);
+            return;
+        }
+
+        foreach (var stream in Streams.Values)
+        {
+            if (stream is TSAudioStream
+                {
+                    StreamType: TSStreamType.DTS_HD_AUDIO
+                        or TSStreamType.DTS_HD_MASTER_AUDIO
+                        or TSStreamType.DTS_HD_SECONDARY_AUDIO
+                } clipAudio)
+            {
+                SyncDtsHdStreamToPlaylists(clipAudio);
+            }
+        }
+    }
+
+    private void SyncDtsHdStreamToPlaylists(TSAudioStream clipAudio)
+    {
+        if (clipAudio is not
+            {
+                StreamType: TSStreamType.DTS_HD_AUDIO
+                    or TSStreamType.DTS_HD_MASTER_AUDIO
+                    or TSStreamType.DTS_HD_SECONDARY_AUDIO,
+                IsInitialized: true
+            })
+        {
+            return;
+        }
+
+        foreach (var playlist in _playlists)
+        {
+            if (playlist == null)
+            {
+                continue;
+            }
+
+            if (playlist.Streams.TryGetValue(clipAudio.PID, out var playlistStream) &&
+                playlistStream is TSAudioStream playlistAudio &&
+                playlistAudio.StreamType == clipAudio.StreamType)
+            {
+                TSCodecDTSHD.SyncToPlaylistStream(clipAudio, playlistAudio);
+            }
+
+            foreach (var angleDict in playlist.AngleStreams)
+            {
+                if (angleDict.TryGetValue(clipAudio.PID, out var angleStream) &&
+                    angleStream is TSAudioStream angleAudio &&
+                    angleAudio.StreamType == clipAudio.StreamType)
+                {
+                    TSCodecDTSHD.SyncToPlaylistStream(clipAudio, angleAudio);
                 }
             }
         }

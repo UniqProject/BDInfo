@@ -264,32 +264,36 @@ public abstract class TSStream
                 case TSStreamType.LPCM_AUDIO:
                     return "LPCM Audio";
                 case TSStreamType.AC3_AUDIO:
-                    return ((TSAudioStream)this).AudioMode == TSAudioMode.Extended
+                    return this is TSAudioStream { AudioMode: TSAudioMode.Extended }
                         ? "Dolby Digital EX Audio"
                         : "Dolby Digital Audio";
                 case TSStreamType.AC3_PLUS_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions
+                    return this is TSAudioStream { HasExtensions: true }
                         ? "Dolby Digital Plus/Atmos Audio"
                         : "Dolby Digital Plus Audio";
                 case TSStreamType.AC3_PLUS_SECONDARY_AUDIO:
                     return "Dolby Digital Plus Audio";
                 case TSStreamType.AC3_TRUE_HD_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "Dolby TrueHD/Atmos Audio" 
+                    return this is TSAudioStream { HasExtensions: true }
+                        ? "Dolby TrueHD/Atmos Audio"
                         : "Dolby TrueHD Audio";
                 case TSStreamType.DTS_AUDIO:
-                    return ((TSAudioStream)this).AudioMode == TSAudioMode.Extended 
-                        ? "DTS-ES Audio" 
+                    return this is TSAudioStream { AudioMode: TSAudioMode.Extended }
+                        ? "DTS-ES Audio"
                         : "DTS Audio";
                 case TSStreamType.DTS_HD_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "DTS:X High-Res Audio" 
+                    return this is TSAudioStream { HasExtensions: true } dtsHdAudio
+                        ? TSCodecDTSHD.IsImaxEnhanced(dtsHdAudio)
+                            ? "IMAX DTS:X High-Res Audio"
+                            : "DTS:X High-Res Audio"
                         : "DTS-HD High-Res Audio";
                 case TSStreamType.DTS_HD_SECONDARY_AUDIO:
                     return "DTS Express";
                 case TSStreamType.DTS_HD_MASTER_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "DTS:X Master Audio" 
+                    return this is TSAudioStream { HasExtensions: true } dtsHdMaAudio
+                        ? TSCodecDTSHD.IsImaxEnhanced(dtsHdMaAudio)
+                            ? "IMAX DTS:X Master Audio"
+                            : "DTS:X Master Audio"
                         : "DTS-HD Master Audio";
                 case TSStreamType.PRESENTATION_GRAPHICS:
                     return "Presentation Graphics";
@@ -337,20 +341,24 @@ public abstract class TSStream
                 case TSStreamType.AC3_PLUS_SECONDARY_AUDIO:
                     return "DD AC3+";
                 case TSStreamType.AC3_TRUE_HD_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "Dolby Atmos" 
+                    return this is TSAudioStream { HasExtensions: true }
+                        ? "Dolby Atmos"
                         : "Dolby TrueHD";
                 case TSStreamType.DTS_AUDIO:
                     return "DTS";
                 case TSStreamType.DTS_HD_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "DTS:X Hi-Res" 
+                    return this is TSAudioStream { HasExtensions: true } dtsHdAltAudio
+                        ? TSCodecDTSHD.IsImaxEnhanced(dtsHdAltAudio)
+                            ? "IMAX DTS:X Hi-Res"
+                            : "DTS:X Hi-Res"
                         : "DTS-HD Hi-Res";
                 case TSStreamType.DTS_HD_SECONDARY_AUDIO:
                     return "DTS Express";
                 case TSStreamType.DTS_HD_MASTER_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "DTS:X Master" 
+                    return this is TSAudioStream { HasExtensions: true } dtsHdMaAltAudio
+                        ? TSCodecDTSHD.IsImaxEnhanced(dtsHdMaAltAudio)
+                            ? "IMAX DTS:X Master"
+                            : "DTS:X Master"
                         : "DTS-HD Master";
                 case TSStreamType.PRESENTATION_GRAPHICS:
                     return "PGS";
@@ -393,29 +401,33 @@ public abstract class TSStream
                 case TSStreamType.LPCM_AUDIO:
                     return "LPCM";
                 case TSStreamType.AC3_AUDIO:
-                    return ((TSAudioStream)this).AudioMode == TSAudioMode.Extended 
-                        ? "AC3-EX" 
+                    return this is TSAudioStream { AudioMode: TSAudioMode.Extended }
+                        ? "AC3-EX"
                         : "AC3";
                 case TSStreamType.AC3_PLUS_AUDIO:
                 case TSStreamType.AC3_PLUS_SECONDARY_AUDIO:
                     return "AC3+";
                 case TSStreamType.AC3_TRUE_HD_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "Atmos" 
+                    return this is TSAudioStream { HasExtensions: true }
+                        ? "Atmos"
                         : "TrueHD";
                 case TSStreamType.DTS_AUDIO:
-                    return ((TSAudioStream)this).AudioMode == TSAudioMode.Extended 
-                        ? "DTS-ES" 
+                    return this is TSAudioStream { AudioMode: TSAudioMode.Extended }
+                        ? "DTS-ES"
                         : "DTS";
                 case TSStreamType.DTS_HD_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "DTS:X HR" 
+                    return this is TSAudioStream { HasExtensions: true } dtsHdShortAudio
+                        ? TSCodecDTSHD.IsImaxEnhanced(dtsHdShortAudio)
+                            ? "IMAX DTS:X HR"
+                            : "DTS:X HR"
                         : "DTS-HD HR";
                 case TSStreamType.DTS_HD_SECONDARY_AUDIO:
                     return "DTS Express";
                 case TSStreamType.DTS_HD_MASTER_AUDIO:
-                    return ((TSAudioStream)this).HasExtensions 
-                        ? "DTS:X MA" 
+                    return this is TSAudioStream { HasExtensions: true } dtsHdMaShortAudio
+                        ? TSCodecDTSHD.IsImaxEnhanced(dtsHdMaShortAudio)
+                            ? "IMAX DTS:X MA"
+                            : "DTS:X MA"
                         : "DTS-HD MA";
                 case TSStreamType.PRESENTATION_GRAPHICS:
                     return "PGS";
@@ -693,6 +705,7 @@ public class TSAudioStream : TSStream
     public bool HasExtensions = false;
 
     public object ExtendedData;
+    internal object PostInitState;
 
     public TSAudioMode AudioMode;
     public TSAudioStream CoreStream;
@@ -753,7 +766,10 @@ public class TSAudioStream : TSStream
                 case TSStreamType.AC3_AUDIO:
                     description += "-EX";
                     break;
-                case TSStreamType.DTS_AUDIO or TSStreamType.DTS_HD_AUDIO or TSStreamType.DTS_HD_MASTER_AUDIO:
+                case TSStreamType.DTS_AUDIO:
+                    description += "-ES";
+                    break;
+                case TSStreamType.DTS_HD_AUDIO or TSStreamType.DTS_HD_MASTER_AUDIO when !HasExtensions:
                     description += "-ES";
                     break;
             }
@@ -774,6 +790,31 @@ public class TSAudioStream : TSStream
             {
                 var objectLabel = AtmosObjectCount == 1 ? "object" : "objects";
                 description += FormattableString.Invariant($"+{AtmosObjectCount:D} {objectLabel}");
+            }
+            else if (StreamType is TSStreamType.DTS_HD_MASTER_AUDIO or TSStreamType.DTS_HD_AUDIO &&
+                     HasExtensions &&
+                     !string.IsNullOrEmpty(description))
+            {
+                TSCodecDTSHD.GetDtsXLayout(this, out var isImax, out var supplementalChannels, out var dynamicObjectCount);
+                if (supplementalChannels > 0)
+                {
+                    description += FormattableString.Invariant($".{supplementalChannels:D}");
+                }
+
+                if (isImax)
+                {
+                    description += "-IMAX";
+                }
+                else if (supplementalChannels == 0 && dynamicObjectCount == 0)
+                {
+                    description += "-X";
+                }
+
+                if (dynamicObjectCount > 0)
+                {
+                    var objectLabel = dynamicObjectCount == 1 ? "object" : "objects";
+                    description += FormattableString.Invariant($"+{dynamicObjectCount:D} {objectLabel}");
+                }
             }
 
             if (SampleRate > 0)
@@ -806,7 +847,12 @@ public class TSAudioStream : TSStream
                         break;
 
                     case TSAudioMode.Surround:
-                        description += " / Dolby Surround";
+                        description += StreamType is TSStreamType.DTS_AUDIO
+                            or TSStreamType.DTS_HD_AUDIO
+                            or TSStreamType.DTS_HD_MASTER_AUDIO
+                            or TSStreamType.DTS_HD_SECONDARY_AUDIO
+                            ? " / Surround"
+                            : " / Dolby Surround";
                         break;
 
                     case TSAudioMode.JointStereo:
@@ -819,7 +865,7 @@ public class TSAudioStream : TSStream
                 description = description[..^3];
             }
 
-            if (CoreStream == null) return description;
+            if (CoreStream is not { IsInitialized: true }) return description;
             var codec = CoreStream.StreamType switch
             {
                 TSStreamType.AC3_AUDIO => "AC3 Core",
