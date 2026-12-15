@@ -453,7 +453,9 @@ public class ReportWindowViewModel : ViewModelBase
                         totalHevcBitRate += videoStream.BitRate;
                     }
 
-                    if (primaryVideoStream == null && !TSCodecHEVC.IsDolbyVisionStream(videoStream))
+                    if (primaryVideoStream == null &&
+                        videoStream.StreamType != TSStreamType.MVC_VIDEO &&
+                        !TSCodecHEVC.IsDolbyVisionStream(videoStream))
                     {
                         primaryVideoStream = videoStream;
                     }
@@ -555,12 +557,15 @@ public class ReportWindowViewModel : ViewModelBase
             sb.Append($"{"Name",-16}{"Time In",-16}{"Length",-16}{"Size",-16}{"Total Bitrate",-16}\r\n");
             sb.Append($"{"---------------",-16}{"-------------",-16}{"-------------",-16}{"-------------",-16}{"-------------",-16}\r\n");
 
-            foreach (var clip in playlist.StreamClips)
+            foreach (var clip in playlist.GetFileDisplayStreamClips())
             {
                 var clipName = clip.DisplayName;
-                if (clip.AngleIndex > 0)
+                var effectiveAngleIndex = clip.IsDependentViewClip
+                    ? clip.PairedMainClip?.AngleIndex ?? 0
+                    : clip.AngleIndex;
+                if (effectiveAngleIndex > 0)
                 {
-                    clipName += $" ({clip.AngleIndex})";
+                    clipName += $" ({effectiveAngleIndex})";
                 }
 
                 var clipSize = $"{clip.PacketSize:N0}";
@@ -633,16 +638,15 @@ public class ReportWindowViewModel : ViewModelBase
                 List<TSStreamDiagnostics> diagList = null;
 
                 if (clip is { AngleIndex: 0 } &&
-                    file != null &&
-                    file.StreamDiagnostics.TryGetValue(diagPID, out diagList))
+                    TSPlaylistFile.TryResolveClipDiagnostics(clip, diagPID, out var diagClip, out diagList))
                 {
                     while (diagIndex < diagList.Count && chapterPosition < chapterEnd)
                     {
                         var diag = diagList[diagIndex++];
 
-                        if (diag.Marker < clip.TimeIn) continue;
+                        if (diagClip.HasTimeRange && !diagClip.ContainsTimestamp(diag.Marker)) continue;
 
-                        chapterPosition = diag.Marker - clip.TimeIn + clip.RelativeTimeIn;
+                        chapterPosition = diagClip.MapToPlaylistTime(diag.Marker);
 
                         var seconds = diag.Interval;
                         var bits = diag.Bytes * 8.0;
@@ -786,7 +790,7 @@ public class ReportWindowViewModel : ViewModelBase
                 sb.Append($"{"----------",-16}{"-------------",-16}{"-----",-16}{"----------",-16}{"-------------",-24}{"--------------",-24}{"---------------",-24}{"--------------",-16}{"-----------",-16}\r\n");
 
                 reportedClips.Clear();
-                foreach (var clip in playlist.StreamClips)
+                foreach (var clip in System.Linq.Enumerable.Concat(playlist.StreamClips, playlist.GetActiveDependentStreamClips()))
                 {
                     if (clip.StreamFile == null || !reportedClips.Add(clip.Name))
                         continue;

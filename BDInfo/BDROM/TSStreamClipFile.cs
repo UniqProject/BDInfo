@@ -1,4 +1,4 @@
-﻿//============================================================================
+//============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
 // Copyright © 2010 Cinema Squid
 //
@@ -17,6 +17,7 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 //=============================================================================
 
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
 using BDInfoLib.BDROM.IO;
@@ -31,6 +32,7 @@ public class TSStreamClipFile
     public string Name;
 
     public Dictionary<ushort, TSStream> Streams = new();
+    public Dictionary<ushort, TSStream> DependentStreams = new();
 
     public TSStreamClipFile(IFileInfo fileInfo)
     {
@@ -50,6 +52,7 @@ public class TSStreamClipFile
             Debug.WriteLine($"Scanning {Name}...");
 #endif
             Streams.Clear();
+            DependentStreams.Clear();
 
             if (FileInfo != null)
             {
@@ -74,52 +77,105 @@ public class TSStreamClipFile
             {
                 throw new Exception($"Clip info file {FileInfo?.Name} has an unknown file type {FileType}.");
             }
-#if DEBUG                
+#if DEBUG
             Debug.WriteLine($"\tFileType: {FileType}");
 #endif
-            var clipIndex = (data[12] << 24) +
-                            (data[13] << 16) +
-                            (data[14] << 8) +
-                            data[15];
+            var clipIndex = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(12, 4));
+            if (clipIndex > 0 && clipIndex <= data.Length - 4)
+            {
+                ParseProgramInfoBlock(data.AsSpan(clipIndex), Streams);
+            }
 
-            var clipLength = (data[clipIndex] << 24) +
-                             (data[clipIndex + 1] << 16) +
-                             (data[clipIndex + 2] << 8) +
-                             data[clipIndex + 3];
+            // BD-ROM Part 3 3D ExtensionData (offset 24): ID1 = 2, ID2 = 5 => ProgramInfo_SS
+            if (data.Length >= 28)
+            {
+                var extensionsOffset = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(24, 4));
+                if (extensionsOffset > 0 && extensionsOffset < data.Length)
+                {
+                    TSBdmvExtensionData.Parse(
+                        data,
+                        extensionsOffset,
+                        (id1, id2, entryData) =>
+                        {
+                            if (id1 == 2 && id2 == 5)
+                            {
+                                ParseProgramInfoBlock(entryData, DependentStreams);
+                            }
+                        });
+                }
+            }
 
-            var clipData = new byte[clipLength];
-            Array.Copy(data, clipIndex + 4, clipData, 0, clipData.Length);
+            IsValid = true;
+        }
+        finally
+        {
+            fileReader?.Close();
+            fileStream?.Close();
+        }
+    }
 
-            int streamCount = clipData[8];
+    private static void ParseProgramInfoBlock(
+        ReadOnlySpan<byte> programSection,
+        Dictionary<ushort, TSStream> targetStreams)
+    {
+        if (programSection.Length < 4)
+            return;
+
+        var clipLength = BinaryPrimitives.ReadUInt32BigEndian(programSection[..4]);
+        var availablePayload = programSection.Length - 4;
+        var clampedLength = clipLength <= (uint)availablePayload ? (int)clipLength : availablePayload;
+        if (clampedLength < 10)
+            return;
+
+        var clipData = programSection.Slice(4, clampedLength);
+
+        var sequenceCount = Math.Max(1, (int)clipData[1]);
+        var seqOffset = 2;
+
+        for (var seqIndex = 0; seqIndex < sequenceCount; seqIndex++)
+        {
+            if (seqOffset + 8 > clipData.Length)
+                break;
+
+            int streamCount = clipData[seqOffset + 6];
 #if DEBUG
             Debug.WriteLine($"\tStreamCount: {streamCount}");
 #endif
-            var streamOffset = 10;
+            var streamOffset = seqOffset + 8;
             for (var streamIndex = 0; streamIndex < streamCount; streamIndex++)
             {
+                if (streamOffset + 3 > clipData.Length)
+                    return;
+
                 TSStream stream = null;
 
-                var pid = (ushort)((clipData[streamOffset] << 8) +
-                                   clipData[streamOffset + 1]);
-
+                var pid = BinaryPrimitives.ReadUInt16BigEndian(clipData.Slice(streamOffset, 2));
                 streamOffset += 2;
 
-                var streamType = (TSStreamType)clipData[streamOffset + 1];
+                int codingInfoLength = clipData[streamOffset];
+                if (codingInfoLength < 1 || streamOffset + 1 + codingInfoLength > clipData.Length)
+                    return;
+
+                var codingInfo = clipData.Slice(streamOffset + 1, codingInfoLength);
+                var streamType = (TSStreamType)codingInfo[0];
                 switch (streamType)
                 {
                     case TSStreamType.MVC_VIDEO:
-                        // TODO
-                        break;
-
                     case TSStreamType.HEVC_VIDEO:
                     case TSStreamType.AVC_VIDEO:
                     case TSStreamType.MPEG1_VIDEO:
                     case TSStreamType.MPEG2_VIDEO:
                     case TSStreamType.VC1_VIDEO:
                     {
-                        var videoFormat = (TSVideoFormat)(clipData[streamOffset + 2] >> 4);
-                        var frameRate = (TSFrameRate)(clipData[streamOffset + 2] & 0xF);
-                        var aspectRatio = (TSAspectRatio)(clipData[streamOffset + 3] >> 4);
+                        var videoFormat = codingInfo.Length > 1
+                            ? (TSVideoFormat)(codingInfo[1] >> 4)
+                            : TSVideoFormat.Unknown;
+                        var frameRate = codingInfo.Length > 1
+                            ? (TSFrameRate)(codingInfo[1] & 0xF)
+                            : TSFrameRate.Unknown;
+                        var aspectRatio = codingInfo.Length > 2
+                            ? (TSAspectRatio)(codingInfo[2] >> 4)
+                            : TSAspectRatio.Unknown;
 
                         stream = new TSVideoStream
                         {
@@ -147,12 +203,15 @@ public class TSStreamClipFile
                     case TSStreamType.MPEG2_AAC_AUDIO:
                     case TSStreamType.MPEG4_AAC_AUDIO:
                     {
-                        var languageBytes = new byte[3];
-                        Array.Copy(clipData, streamOffset + 3, languageBytes, 0, languageBytes.Length);
-
-                        var languageCode = Encoding.ASCII.GetString(languageBytes);
-                        var channelLayout = (TSChannelLayout)(clipData[streamOffset + 2] >> 4);
-                        var sampleRate = (TSSampleRate)(clipData[streamOffset + 2] & 0xF);
+                        var channelLayout = codingInfo.Length > 1
+                            ? (TSChannelLayout)(codingInfo[1] >> 4)
+                            : TSChannelLayout.Unknown;
+                        var sampleRate = codingInfo.Length > 1
+                            ? (TSSampleRate)(codingInfo[1] & 0xF)
+                            : TSSampleRate.Unknown;
+                        var languageCode = codingInfo.Length >= 5
+                            ? Encoding.ASCII.GetString(codingInfo.Slice(2, 3))
+                            : string.Empty;
 
                         stream = new TSAudioStream
                         {
@@ -169,10 +228,9 @@ public class TSStreamClipFile
                     case TSStreamType.INTERACTIVE_GRAPHICS:
                     case TSStreamType.PRESENTATION_GRAPHICS:
                     {
-                        var languageBytes = new byte[3];
-                        Array.Copy(clipData, streamOffset + 2, languageBytes, 0, languageBytes.Length);
-
-                        var languageCode = Encoding.ASCII.GetString(languageBytes);
+                        var languageCode = codingInfo.Length >= 4
+                            ? Encoding.ASCII.GetString(codingInfo.Slice(1, 3))
+                            : string.Empty;
 
                         stream = new TSGraphicsStream
                         {
@@ -186,9 +244,9 @@ public class TSStreamClipFile
 
                     case TSStreamType.SUBTITLE:
                     {
-                        var languageBytes = new byte[3];
-                        Array.Copy(clipData, streamOffset + 3, languageBytes, 0, languageBytes.Length);
-                        var languageCode = Encoding.ASCII.GetString(languageBytes);
+                        var languageCode = codingInfo.Length >= 5
+                            ? Encoding.ASCII.GetString(codingInfo.Slice(2, 3))
+                            : string.Empty;
 #if DEBUG
                         Debug.WriteLine($"\t{pid} {streamType} {languageCode}");
 #endif
@@ -200,21 +258,17 @@ public class TSStreamClipFile
                         break;
                 }
 
-                if (stream != null)
+                if (stream != null && !targetStreams.ContainsKey(pid))
                 {
                     stream.PID = pid;
                     stream.StreamType = streamType;
-                    Streams.Add(pid, stream);
+                    targetStreams.Add(pid, stream);
                 }
 
-                streamOffset += clipData[streamOffset] + 1;
+                streamOffset += codingInfoLength + 1;
             }
-            IsValid = true;
-        }
-        finally
-        {
-            fileReader?.Close();
-            fileStream?.Close();
+
+            seqOffset = streamOffset;
         }
     }
 }

@@ -455,6 +455,7 @@ public abstract class TSStream
         stream.BitRate = BitRate;
         stream.IsInitialized = IsInitialized;
         stream.LanguageCode = _languageCode;
+        stream.BaseView = BaseView;
 
         if (Descriptors == null) return;
 
@@ -645,6 +646,12 @@ public class TSVideoStream : TSStream
                 var extendedInfo = string.Join(" / ", extendedData.ExtendedFormatInfo);
                 description += extendedInfo;
             }
+            else if (StreamType == TSStreamType.MVC_VIDEO &&
+                     ExtendedData is TSCodecMVC.ExtendedDataSet { ExtendedFormatInfo.Count: > 0 } mvcExtendedData)
+            {
+                var extendedInfo = string.Join(" / ", mvcExtendedData.ExtendedFormatInfo);
+                description += extendedInfo;
+            }
             if (description.EndsWith(" / "))
             {
                 description = description[..^3];
@@ -667,7 +674,12 @@ public class TSVideoStream : TSStream
         stream.FrameRateDenominator = FrameRateDenominator;
         stream.AspectRatio = AspectRatio;
         stream.EncodingProfile = EncodingProfile;
-        stream.ExtendedData = ExtendedData;
+        stream.ExtendedData = ExtendedData switch
+        {
+            TSCodecMVC.ExtendedDataSet mvcCtx => mvcCtx.Clone(),
+            TSCodecAVC.ExtendedDataSet avcCtx => avcCtx.Clone(),
+            _ => ExtendedData
+        };
         stream.WidthFromBitstream = WidthFromBitstream;
         stream.HeightFromBitstream = HeightFromBitstream;
         stream.IsInterlacedFromBitstream = IsInterlacedFromBitstream;
@@ -910,6 +922,8 @@ public class TSGraphicsStream : TSStream
     public int Height;
     public int Captions;
     public int ForcedCaptions;
+    public int OffsetSequenceId = -1;
+    public bool IsStereoscopic;
     public Dictionary<int, TSCodecPGS.Frame> CaptionIDs;
     public TSCodecPGS.Frame LastFrame;
 
@@ -933,6 +947,8 @@ public class TSGraphicsStream : TSStream
         stream.Height = Height;
         stream.Captions = Captions;
         stream.ForcedCaptions = ForcedCaptions;
+        stream.OffsetSequenceId = OffsetSequenceId;
+        stream.IsStereoscopic = IsStereoscopic;
         stream.CaptionIDs = CaptionIDs;
         stream.LastFrame = LastFrame;
         return stream;
@@ -948,11 +964,11 @@ public class TSGraphicsStream : TSStream
                 description = FormattableString.Invariant($"{Width:D}x{Height:D}");
             }
 
-            if (Captions <= 0 && ForcedCaptions <= 0) return description;
-
             if (Captions > 0)
             {
-                description += FormattableString.Invariant($" / {Captions:D} Caption{(Captions > 1 ? "s" : "")}");
+                description += string.IsNullOrEmpty(description)
+                    ? FormattableString.Invariant($"{Captions:D} Caption{(Captions > 1 ? "s" : "")}")
+                    : FormattableString.Invariant($" / {Captions:D} Caption{(Captions > 1 ? "s" : "")}");
             }
 
             if (ForcedCaptions > 0)
@@ -962,8 +978,25 @@ public class TSGraphicsStream : TSStream
 
                 description += Captions > 0
                     ? FormattableString.Invariant($" ({descriptionStr})")
-                    : FormattableString.Invariant($" / {descriptionStr}");
+                    : string.IsNullOrEmpty(description)
+                        ? descriptionStr
+                        : FormattableString.Invariant($" / {descriptionStr}");
             }
+
+            if (OffsetSequenceId >= 0)
+            {
+                var planeStr = FormattableString.Invariant($"3D-Plane: {OffsetSequenceId:D}");
+                description += string.IsNullOrEmpty(description)
+                    ? planeStr
+                    : FormattableString.Invariant($" / {planeStr}");
+            }
+            else if (IsStereoscopic)
+            {
+                description += string.IsNullOrEmpty(description)
+                    ? "3D-Stereo"
+                    : " / 3D-Stereo";
+            }
+
             return description;
         }
     }
@@ -971,16 +1004,24 @@ public class TSGraphicsStream : TSStream
 
 public class TSTextStream : TSStream
 {
+    public int OffsetSequenceId = -1;
+
     public TSTextStream()
     {
         IsVBR = true;
         IsInitialized = true;
     }
 
+    public override string Description =>
+        OffsetSequenceId >= 0
+            ? FormattableString.Invariant($"3D-Plane: {OffsetSequenceId:D}")
+            : string.Empty;
+
     public override TSStream Clone()
     {
         var stream = new TSTextStream();
         CopyTo(stream);
+        stream.OffsetSequenceId = OffsetSequenceId;
         return stream;
     }
 }

@@ -366,6 +366,373 @@ internal static class VideoBitstreamBuilder
         return writer.ToArray();
     }
 
+    public static byte[] BuildMvcDependentDelimiterNal(byte? primaryPicType = 0)
+    {
+        if (primaryPicType is not { } picType)
+        {
+            return BitWriter.WrapAvcNal(0, 24, []);
+        }
+
+        var writer = new BitWriter();
+        writer.WriteBits(picType, 3);
+        writer.WriteRbspTrailingBits();
+        return BitWriter.WrapAvcNal(0, 24, writer.ToArray());
+    }
+
+    public static byte[] BuildMvcSubsetSpsNal(
+        byte spsId = 1,
+        byte profileIdc = 128,
+        byte levelIdc = 41,
+        uint width = 1920,
+        uint height = 1080,
+        bool frameMbsOnlyFlag = true,
+        byte aspectRatioIdc = 1,
+        bool includeBaseVui = true,
+        bool baseTimingInfoPresent = true,
+        uint numUnitsInTick = 1001,
+        uint timeScale = 48000,
+        bool includeBaseNalHrd = true,
+        bool basePicStructPresentFlag = true,
+        ushort[]? viewIds = null,
+        bool includeMvcVui = true,
+        bool mvcVuiTimingInfoPresent = true,
+        uint mvcVuiNumUnitsInTick = 1001,
+        uint mvcVuiTimeScale = 48000,
+        bool includeMvcVuiNalHrd = false,
+        bool mvcVuiPicStructPresent = true,
+        bool appendTrailingBits = true)
+    {
+        var views = viewIds ?? [0, 1];
+        var writer = new BitWriter();
+
+        // 1. seq_parameter_set_data() without trailing bits
+        writer.WriteBits(profileIdc, 8);
+        writer.WriteBits(0x00, 8);
+        writer.WriteBits(levelIdc, 8);
+        writer.WriteUe(spsId);
+
+        if (profileIdc is 100 or 110 or 122 or 244 or 44 or 83 or 86 or 118 or 128 or 138 or 139 or 134 or 135 or 144)
+        {
+            writer.WriteUe(1); // chroma_format_idc = 1 (4:2:0)
+            writer.WriteUe(0); // bit_depth_luma_minus8
+            writer.WriteUe(0); // bit_depth_chroma_minus8
+            writer.WriteBit(false); // qpprime_y_zero_transform_bypass_flag
+            writer.WriteBit(false); // seq_scaling_matrix_present_flag
+        }
+
+        writer.WriteUe(0); // log2_max_frame_num_minus4
+        writer.WriteUe(0); // pic_order_cnt_type
+        writer.WriteUe(0); // log2_max_pic_order_cnt_lsb_minus4
+        writer.WriteUe(4); // max_num_ref_frames
+        writer.WriteBit(false); // gaps_in_frame_num_value_allowed_flag
+
+        var widthInMbs = (width + 15U) / 16U;
+        var mapUnitHeight = frameMbsOnlyFlag ? 16U : 32U;
+        var heightInMapUnits = (height + mapUnitHeight - 1U) / mapUnitHeight;
+        var codedWidth = widthInMbs * 16U;
+        var codedHeight = heightInMapUnits * mapUnitHeight;
+
+        writer.WriteUe(widthInMbs - 1U);
+        writer.WriteUe(heightInMapUnits - 1U);
+        writer.WriteBit(frameMbsOnlyFlag);
+        if (!frameMbsOnlyFlag)
+        {
+            writer.WriteBit(false); // mb_adaptive_frame_field_flag
+        }
+
+        writer.WriteBit(true); // direct_8x8_inference_flag
+
+        var cropRightBytes = codedWidth - width;
+        var cropBottomBytes = codedHeight - height;
+        var cropUnitX = 2U;
+        var cropUnitY = 2U * (frameMbsOnlyFlag ? 1U : 2U);
+        var hasCrop = cropRightBytes > 0 || cropBottomBytes > 0;
+        writer.WriteBit(hasCrop);
+        if (hasCrop)
+        {
+            writer.WriteUe(0);
+            writer.WriteUe(cropRightBytes / cropUnitX);
+            writer.WriteUe(0);
+            writer.WriteUe(cropBottomBytes / cropUnitY);
+        }
+
+        writer.WriteBit(includeBaseVui);
+        if (includeBaseVui)
+        {
+            var hasSar = aspectRatioIdc > 0;
+            writer.WriteBit(hasSar);
+            if (hasSar)
+            {
+                writer.WriteBits(aspectRatioIdc, 8);
+            }
+
+            writer.WriteBit(false); // overscan_info_present_flag
+            writer.WriteBit(false); // video_signal_type_present_flag
+            writer.WriteBit(false); // chroma_loc_info_present_flag
+
+            writer.WriteBit(baseTimingInfoPresent);
+            if (baseTimingInfoPresent)
+            {
+                writer.WriteBits(numUnitsInTick, 32);
+                writer.WriteBits(timeScale, 32);
+                writer.WriteBit(true); // fixed_frame_rate_flag
+            }
+
+            writer.WriteBit(includeBaseNalHrd);
+            if (includeBaseNalHrd)
+            {
+                WriteAvcHrdBlock(writer);
+            }
+
+            writer.WriteBit(false); // vcl_hrd_parameters_present_flag
+            if (includeBaseNalHrd)
+            {
+                writer.WriteBit(false); // low_delay_hrd_flag
+            }
+
+            writer.WriteBit(basePicStructPresentFlag);
+            writer.WriteBit(false); // bitstream_restriction_flag
+        }
+
+        // 2. subset_seq_parameter_set_rbsp() MVC extension (profile_idc == 118 || 128)
+        if (profileIdc is 118 or 128)
+        {
+            writer.WriteBit(true); // bit_equal_to_one
+            writer.WriteUe((uint)(views.Length - 1));
+            foreach (var v in views)
+            {
+                writer.WriteUe(v);
+            }
+
+            // Anchor refs for views 1..N-1
+            for (var i = 1; i < views.Length; i++)
+            {
+                writer.WriteUe(1); // num_anchor_refs_l0[i] = 1
+                writer.WriteUe(views[0]);
+                writer.WriteUe(0); // num_anchor_refs_l1[i] = 0
+            }
+
+            // Non-anchor refs for views 1..N-1
+            for (var i = 1; i < views.Length; i++)
+            {
+                writer.WriteUe(1); // num_non_anchor_refs_l0[i] = 1
+                writer.WriteUe(views[0]);
+                writer.WriteUe(0); // num_non_anchor_refs_l1[i] = 0
+            }
+
+            // num_level_values_signalled_minus1 = 0
+            writer.WriteUe(0);
+            writer.WriteBits(levelIdc > 0 ? levelIdc : 41U, 8);
+            writer.WriteUe(0); // num_applicable_ops_minus1 = 0
+            writer.WriteBits(0, 3); // applicable_op_temporal_id
+            writer.WriteUe((uint)(views.Length - 1)); // applicable_op_num_target_views_minus1
+            foreach (var v in views)
+            {
+                writer.WriteUe(v);
+            }
+            writer.WriteUe((uint)(views.Length - 1)); // applicable_op_num_views_minus1
+
+            writer.WriteBit(includeMvcVui);
+            if (includeMvcVui)
+            {
+                writer.WriteUe(0); // vui_mvc_num_ops_minus1 = 0
+                writer.WriteBits(0, 3); // vui_mvc_temporal_id[0]
+                writer.WriteUe((uint)(views.Length - 1)); // vui_mvc_num_target_views_minus1[0]
+                foreach (var v in views)
+                {
+                    writer.WriteUe(v);
+                }
+
+                writer.WriteBit(mvcVuiTimingInfoPresent);
+                if (mvcVuiTimingInfoPresent)
+                {
+                    writer.WriteBits(mvcVuiNumUnitsInTick, 32);
+                    writer.WriteBits(mvcVuiTimeScale, 32);
+                    writer.WriteBit(true); // vui_mvc_fixed_frame_rate_flag
+                }
+
+                writer.WriteBit(includeMvcVuiNalHrd);
+                if (includeMvcVuiNalHrd)
+                {
+                    WriteAvcHrdBlock(writer);
+                }
+
+                writer.WriteBit(false); // vui_mvc_vcl_hrd_parameters_present_flag
+                if (includeMvcVuiNalHrd)
+                {
+                    writer.WriteBit(false); // vui_mvc_low_delay_hrd_flag
+                }
+
+                writer.WriteBit(mvcVuiPicStructPresent);
+            }
+
+            writer.WriteBit(false); // additional_extension2_flag = 0
+        }
+
+        if (appendTrailingBits)
+        {
+            writer.WriteRbspTrailingBits();
+        }
+
+        return BitWriter.WrapAvcNal(3, 15, writer.ToArray());
+    }
+
+    private static void WriteAvcHrdBlock(BitWriter writer)
+    {
+        writer.WriteUe(0); // cpb_cnt_minus1
+        writer.WriteBits(4, 4); // bit_rate_scale
+        writer.WriteBits(4, 4); // cpb_size_scale
+        writer.WriteUe(39062); // bit_rate_value_minus1
+        writer.WriteUe(117187); // cpb_size_value_minus1
+        writer.WriteBit(false); // cbr_flag
+        writer.WriteBits(23, 5); // initial_cpb_removal_delay_length_minus1
+        writer.WriteBits(23, 5); // cpb_removal_delay_length_minus1
+        writer.WriteBits(23, 5); // dpb_output_delay_length_minus1
+        writer.WriteBits(24, 5); // time_offset_length
+    }
+
+    public static byte[] BuildMvcSliceExtensionNal(
+        byte nalRefIdc,
+        uint firstMbInSlice,
+        uint sliceType,
+        uint ppsId = 1,
+        uint frameNum = 0,
+        bool nonIdrFlag = true,
+        ushort viewId = 1,
+        byte temporalId = 0,
+        bool anchorPicFlag = false,
+        bool interViewFlag = false,
+        bool svcExtensionFlag = false,
+        bool? fieldPicFlag = null)
+    {
+        var writer = new BitWriter();
+        writer.WriteUe(firstMbInSlice);
+        writer.WriteUe(sliceType);
+        writer.WriteUe(ppsId);
+        writer.WriteBits(frameNum, 4);
+        if (fieldPicFlag is { } isField)
+        {
+            writer.WriteBit(isField);
+            if (isField)
+            {
+                writer.WriteBit(false); // bottom_field_flag
+            }
+        }
+
+        if (!nonIdrFlag)
+        {
+            writer.WriteUe(0); // idr_pic_id
+        }
+
+        writer.WriteBits(0, 4); // pic_order_cnt_lsb
+        writer.WriteRbspTrailingBits();
+
+        return BitWriter.WrapMvcNal(
+            nalRefIdc: nalRefIdc,
+            nalUnitType: 20,
+            nonIdrFlag: nonIdrFlag,
+            priorityId: 0,
+            viewId: viewId,
+            temporalId: temporalId,
+            anchorPicFlag: anchorPicFlag,
+            interViewFlag: interViewFlag,
+            rbsp: writer.ToArray(),
+            svcExtensionFlag: svcExtensionFlag);
+    }
+
+    public static byte[] BuildMvcScalableNestingPayload(
+        bool operationPointFlag = false,
+        bool allViewComponentsInAu = false,
+        ushort[]? viewIds = null,
+        byte opTemporalId = 0,
+        params (uint PayloadType, byte[] Payload)[] nestedMessages)
+    {
+        var ids = viewIds ?? [1];
+        var writer = new BitWriter();
+        writer.WriteBit(operationPointFlag);
+        if (!operationPointFlag)
+        {
+            writer.WriteBit(allViewComponentsInAu);
+            if (!allViewComponentsInAu)
+            {
+                writer.WriteUe((uint)(ids.Length - 1));
+                foreach (var id in ids)
+                {
+                    writer.WriteBits(id, 10); // sei_view_id[i] u(10)
+                }
+            }
+        }
+        else
+        {
+            writer.WriteUe((uint)(ids.Length - 1));
+            foreach (var id in ids)
+            {
+                writer.WriteBits(id, 10); // sei_op_view_id[i] u(10)
+            }
+
+            writer.WriteBits(opTemporalId, 3); // sei_op_temporal_id u(3)
+        }
+
+        while ((writer.BitLength & 7) != 0)
+        {
+            writer.WriteBit(false); // sei_nesting_zero_bit = 0
+        }
+
+        var nestedBytes = BuildSeiRbsp(appendTrailingStopByte: false, nestedMessages);
+        return BitWriter.Concat(writer.ToArray(), nestedBytes);
+    }
+
+    public static byte[] BuildBlurayOfmdUserDataPayload(
+        int sequenceCount = 32,
+        int framesInGop = 24,
+        byte frameRateCode = (byte)BDInfoLib.BDROM.TSFrameRate.FRAMERATE_23_976,
+        ulong pts90k = 54_000_000UL,
+        IReadOnlyDictionary<int, sbyte[]>? planeOffsets = null)
+    {
+        var matrixBytes = sequenceCount * framesInGop;
+        var payload = new byte[16 + 14 + matrixBytes];
+        BDInfoLib.BDROM.TSCodecMVC.BlurayOfmdSeiUuid.CopyTo(payload.AsSpan(0, 16));
+
+        var ofmd = payload.AsSpan(16);
+        "OFMD"u8.CopyTo(ofmd[..4]);
+        ofmd[4] = (byte)(0x80 | (frameRateCode & 0x0F));
+
+        var pts = pts90k & 0x1_FFFF_FFFFUL;
+        ofmd[5] = (byte)((pts >> 30) & 0x07);
+        ofmd[6] = (byte)(0x80 | ((pts >> 23) & 0x7F));
+        ofmd[7] = (byte)((pts >> 15) & 0xFF);
+        ofmd[8] = (byte)(0x80 | ((pts >> 8) & 0x7F));
+        ofmd[9] = (byte)(pts & 0xFF);
+        ofmd[10] = (byte)(0x80 | (sequenceCount & 0x3F));
+        ofmd[11] = (byte)framesInGop;
+        ofmd[12] = 0x00;
+        ofmd[13] = 0x00;
+
+        // Default all planes to 0x80 (Blu-ray 3D undefined/empty depth).
+        var matrix = ofmd.Slice(14, matrixBytes);
+        matrix.Fill(0x80);
+
+        if (planeOffsets is not null)
+        {
+            foreach (var (planeId, samples) in planeOffsets)
+            {
+                if ((uint)planeId >= (uint)sequenceCount || samples.Length == 0)
+                    continue;
+
+                var planeSpan = matrix.Slice(planeId * framesInGop, framesInGop);
+                for (var f = 0; f < framesInGop; f++)
+                {
+                    var sample = samples[f % samples.Length];
+                    planeSpan[f] = sample >= 0
+                        ? (byte)(sample & 0x7F)
+                        : (byte)(0x80 | (Math.Min(127, -sample) & 0x7F));
+                }
+            }
+        }
+
+        return payload;
+    }
+
     public static byte[] BuildHevcAudNal(byte picType = 0)
     {
         var writer = new BitWriter();

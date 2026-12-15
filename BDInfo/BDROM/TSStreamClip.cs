@@ -1,4 +1,4 @@
-﻿//============================================================================
+//============================================================================
 // BDInfo - Blu-ray Video and Audio Analysis Tool
 // Copyright © 2010 Cinema Squid
 //
@@ -17,10 +17,15 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 //=============================================================================
 
+using System.Numerics;
+
 namespace BDInfoLib.BDROM;
 
 public class TSStreamClip
 {
+    public const double TicksPerSecond90KHz = 90000.0;
+    public const double TicksPerSecond45KHz = 45000.0;
+
     public int AngleIndex = 0;
     public string Name;
     public double TimeIn;
@@ -40,6 +45,9 @@ public class TSStreamClip
 
     public TSStreamFile StreamFile;
     public TSStreamClipFile StreamClipFile;
+    public TSStreamClip PairedMainClip;
+    public TSStreamClip DependentStreamClip;
+    public bool IsDependentViewClip;
 
     public TSStreamClip(TSStreamFile streamFile, TSStreamClipFile streamClipFile)
     {
@@ -82,6 +90,43 @@ public class TSStreamClip
             return 0;
         }
     }
+
+    public bool HasTimeRange => TimeOutTicks90KHz > TimeInTicks90KHz;
+
+    public long TimeInTicks90KHz => ConvertSecondsTo90KHzTicks(TimeIn);
+
+    public long TimeOutTicks90KHz => ConvertSecondsTo90KHzTicks(TimeOut);
+
+    public static long ConvertSecondsTo90KHzTicks(double seconds) =>
+        (long)Math.Round(seconds * TicksPerSecond90KHz);
+
+    public static double Convert90KHzToSeconds(BigInteger ticks) =>
+        (double)ticks / TicksPerSecond90KHz;
+
+    public static double Convert90KHzToSeconds(ulong ticks) =>
+        ticks / TicksPerSecond90KHz;
+
+    public static double Convert45KHzToSeconds(long ticks) =>
+        ticks / TicksPerSecond45KHz;
+
+    public bool ContainsPtsTicks90KHz(long ptsTicks90KHz)
+    {
+        var inTicks = TimeInTicks90KHz;
+        var outTicks = TimeOutTicks90KHz;
+        return outTicks > inTicks && ptsTicks90KHz >= inTicks && ptsTicks90KHz < outTicks;
+    }
+
+    public bool ContainsTimestamp(double timestampSeconds) =>
+        ContainsPtsTicks90KHz(ConvertSecondsTo90KHzTicks(timestampSeconds));
+
+    public double ClampEndTimestamp(double endTimestampSeconds) =>
+        TimeOut > TimeIn ? Math.Min(endTimestampSeconds, TimeOut) : endTimestampSeconds;
+
+    public double MapToPlaylistTime(double timestampSeconds) =>
+        timestampSeconds - TimeIn + RelativeTimeIn;
+
+    public ulong GetEstimatedSize(bool enableSsif) =>
+        enableSsif && InterleavedFileSize > 0 ? InterleavedFileSize : FileSize;
 
     public bool IsCompatible(TSStreamClip clip)
     {

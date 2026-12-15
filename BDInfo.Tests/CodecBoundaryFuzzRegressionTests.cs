@@ -87,6 +87,53 @@ public sealed class CodecBoundaryFuzzRegressionTests
                 Assert.InRange(hevcBuf.Position, 0, hevcBuf.Length);
             }
         }
+
+        var mvcNestedOfmd = VideoBitstreamBuilder.BuildMvcScalableNestingPayload(
+            operationPointFlag: false,
+            allViewComponentsInAu: false,
+            viewIds: [1],
+            nestedMessages:
+            [
+                (5U, VideoBitstreamBuilder.BuildBlurayOfmdUserDataPayload(
+                    sequenceCount: 8,
+                    framesInGop: 4,
+                    planeOffsets: new Dictionary<int, sbyte[]> { [0] = [4, 5, -2, 0] }))
+            ]);
+        var mvcAu = BitWriter.Concat(
+            VideoBitstreamBuilder.BuildMvcDependentDelimiterNal(),
+            VideoBitstreamBuilder.BuildMvcSubsetSpsNal(spsId: 1, width: 1920, height: 1080),
+            VideoBitstreamBuilder.BuildAvcPpsNal(ppsId: 1, spsId: 1, picScalingMatrixPresentFlag: true),
+            VideoBitstreamBuilder.BuildAvcSeiNal(true, (37U, mvcNestedOfmd)),
+            VideoBitstreamBuilder.BuildMvcSliceExtensionNal(3, firstMbInSlice: 0, sliceType: 5, ppsId: 1, nonIdrFlag: false, anchorPicFlag: true));
+
+        for (var len = 0; len <= mvcAu.Length; len++)
+        {
+            var coldMvc = new TSVideoStream { PID = 0x1012, StreamType = TSStreamType.MVC_VIDEO };
+            var buffer = TestBufferHelper.CreateReadBuffer(mvcAu.AsSpan(0, len));
+            string? tag = null;
+            TSCodecMVC.Scan(coldMvc, buffer, ref tag, isFullScan: false);
+            Assert.InRange(buffer.Position, 0, buffer.Length);
+        }
+
+        var warmMvc = new TSVideoStream { PID = 0x1012, StreamType = TSStreamType.MVC_VIDEO };
+        string? initMvcTag = null;
+        TSCodecMVC.Scan(warmMvc, TestBufferHelper.CreateReadBuffer(mvcAu), ref initMvcTag, isFullScan: false);
+        Assert.True(warmMvc.IsInitialized);
+
+        var mvcSlice = VideoBitstreamBuilder.BuildMvcSliceExtensionNal(2, firstMbInSlice: 0, sliceType: 6, ppsId: 1, frameNum: 1);
+        foreach (var boundary in boundaries)
+        {
+            for (var shift = -6; shift <= 6; shift++)
+            {
+                var padLen = Math.Max(0, boundary + shift);
+                var mvcShifted = BitWriter.Concat(new byte[padLen], mvcSlice, new byte[64]);
+                var mvcBuf = TestBufferHelper.CreateReadBuffer(mvcShifted);
+                string? mvcTag = null;
+                TSCodecMVC.Scan(warmMvc, mvcBuf, ref mvcTag, isFullScan: false);
+                Assert.Equal("B", mvcTag);
+                Assert.InRange(mvcBuf.Position, 0, mvcBuf.Length);
+            }
+        }
     }
 
     [Fact]

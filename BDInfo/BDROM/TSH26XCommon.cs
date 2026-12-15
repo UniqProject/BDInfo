@@ -213,6 +213,52 @@ internal static class TSH26XCommon
 
         return a;
     }
+
+    internal static void SyncBitstreamVideoFields(TSVideoStream source, TSVideoStream target)
+    {
+        if (!string.IsNullOrEmpty(source.EncodingProfile) && target.EncodingProfile != source.EncodingProfile)
+            target.EncodingProfile = source.EncodingProfile;
+
+        if ((target.Width == 0 || target.WidthFromBitstream) && source.Width > 0)
+        {
+            target.Width = source.Width;
+            target.WidthFromBitstream = true;
+        }
+
+        if ((target.Height == 0 || target.HeightFromBitstream) && source.Height > 0)
+        {
+            target.Height = source.Height;
+            target.HeightFromBitstream = true;
+        }
+
+        if (target.VideoFormat == TSVideoFormat.Unknown || target.IsInterlacedFromBitstream)
+        {
+            target.IsInterlaced = source.IsInterlaced;
+            target.IsInterlacedFromBitstream = true;
+        }
+
+        if (target.FrameRateEnumerator == 0 || target.FrameRateDenominator == 0 || target.FrameRateFromBitstream)
+        {
+            if (source is { FrameRateEnumerator: > 0, FrameRateDenominator: > 0 })
+            {
+                target.FrameRateEnumerator = source.FrameRateEnumerator;
+                target.FrameRateDenominator = source.FrameRateDenominator;
+                target.FrameRateFromBitstream = true;
+            }
+            else if (target.FrameRateFromBitstream)
+            {
+                target.FrameRateEnumerator = 0;
+                target.FrameRateDenominator = 0;
+                target.FrameRateFromBitstream = false;
+            }
+        }
+
+        if (target.AspectRatio == TSAspectRatio.Unknown || target.AspectRatioFromBitstream)
+        {
+            target.AspectRatio = source.AspectRatio;
+            target.AspectRatioFromBitstream = source.AspectRatio != TSAspectRatio.Unknown;
+        }
+    }
 }
 
 internal ref struct RbspBitReader

@@ -129,6 +129,40 @@ internal sealed class BitWriter
         return result;
     }
 
+    public static byte[] WrapMvcNal(
+        byte nalRefIdc,
+        byte nalUnitType,
+        bool nonIdrFlag,
+        byte priorityId,
+        ushort viewId,
+        byte temporalId,
+        bool anchorPicFlag,
+        bool interViewFlag,
+        ReadOnlySpan<byte> rbsp,
+        bool svcExtensionFlag = false,
+        bool fourByteStartCode = true,
+        bool escapeRbsp = true)
+    {
+        var payload = escapeRbsp ? EscapeRbspToEbsp(rbsp) : rbsp.ToArray();
+        var startCodeLen = fourByteStartCode ? 4 : 3;
+        var result = new byte[startCodeLen + 4 + payload.Length];
+        result[startCodeLen - 1] = 0x01;
+        result[startCodeLen] = (byte)(((nalRefIdc & 0x03) << 5) | (nalUnitType & 0x1F));
+        result[startCodeLen + 1] = (byte)(
+            (svcExtensionFlag ? 0x80 : 0x00) |
+            (nonIdrFlag ? 0x40 : 0x00) |
+            (priorityId & 0x3F));
+        result[startCodeLen + 2] = (byte)((viewId >> 2) & 0xFF);
+        result[startCodeLen + 3] = (byte)(
+            ((viewId & 0x03) << 6) |
+            ((temporalId & 0x07) << 3) |
+            (anchorPicFlag ? 0x04 : 0x00) |
+            (interViewFlag ? 0x02 : 0x00) |
+            0x01); // reserved_one_bit = 1
+        payload.CopyTo(result, startCodeLen + 4);
+        return result;
+    }
+
     public static byte[] WrapHevcNal(
         byte nalUnitType,
         ReadOnlySpan<byte> rbsp,

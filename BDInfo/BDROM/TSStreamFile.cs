@@ -31,6 +31,7 @@ public class TSStreamState
 
     public ulong TotalPackets;
     public ulong WindowPackets;
+    public ulong PendingPesPackets;
 
     public ulong TotalBytes;
     public ulong WindowBytes;
@@ -141,6 +142,10 @@ public class TSPacketParser
     public TSStreamState StreamState;
 
     public ulong TotalPackets;
+
+    internal ushort ActiveVideoPid;
+    internal BigInteger ActiveVideoPts;
+    internal bool HasActiveVideoPts;
 }
 
 public class TSStreamDiagnostics
@@ -168,7 +173,21 @@ public class TSStreamFile
 
     public Dictionary<ushort, List<TSStreamDiagnostics>> StreamDiagnostics = new();
 
+    private Dictionary<ushort, TSStream> _stagedStreams;
+    private Dictionary<ushort, List<TSStreamDiagnostics>> _stagedDiagnostics;
+    private double _stagedLength;
+
+    private Dictionary<ushort, TSStream> ActiveStreams => _stagedStreams ?? Streams;
+    private Dictionary<ushort, List<TSStreamDiagnostics>> ActiveDiagnostics => _stagedDiagnostics ?? StreamDiagnostics;
+
+    private sealed record PlaylistScanClips(
+        TSPlaylistFile Playlist,
+        List<TSStreamClip> AllMatchingClips,
+        List<TSStreamClip> MainAngleClips,
+        List<TSStreamClip>[] AngleClips);
+
     private List<TSPlaylistFile> _playlists;
+    private List<PlaylistScanClips> _playlistScanCache = [];
 
     public TSStreamFile(IFileInfo fileInfo)
     {
@@ -236,7 +255,12 @@ public class TSStreamFile
 
             case TSStreamType.MVC_VIDEO:
                 TSCodecMVC.Scan(
-                    (TSVideoStream)stream, buffer, ref streamState.StreamTag);
+                    (TSVideoStream)stream,
+                    buffer,
+                    ref streamState.StreamTag,
+                    isFullScan,
+                    isEndOfStream,
+                    pesPts90KHz: streamState.PTSCount > 0 ? (ulong)(streamState.PTS & 0x1_FFFF_FFFFUL) : null);
                 break;
 
             case TSStreamType.HEVC_VIDEO:
@@ -315,7 +339,7 @@ public class TSStreamFile
 
         var isAVC = false;
         var isMVC = false;
-        foreach (var finishedStream in Streams.Values)
+        foreach (var finishedStream in ActiveStreams.Values)
         {
             if (!finishedStream.IsInitialized)
             {
@@ -325,6 +349,13 @@ public class TSStreamFile
                 !isEndOfStream &&
                 finishedStream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } hevcStream &&
                 TSCodecHEVC.NeedsQuickScanMetadata(hevcStream))
+            {
+                return false;
+            }
+            if (!isFullScan &&
+                !isEndOfStream &&
+                finishedStream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } mvcStream &&
+                TSCodecMVC.NeedsQuickScanMetadata(mvcStream))
             {
                 return false;
             }
@@ -359,27 +390,34 @@ public class TSStreamFile
                     break;
             }
         }
-        if (isMVC && !isAVC)
+        if (BDInfoLibSettings.EnableSSIF && InterleavedFile != null && isMVC && !isAVC)
         {
             return false;
         }
         return true;
     }
 
-    private void UpdateStreamBitrates(ushort ptsPid, BigInteger pts, BigInteger ptsDiff)
+    private void UpdateStreamBitrates(ushort ptsPid, BigInteger pts, BigInteger ptsDiff, bool hasPts = true)
     {
         if (_playlists == null) return;
 
+        var activeStreams = ActiveStreams;
         foreach (var pid in _streamStates.Keys
-                     .Where(pid => !Streams.ContainsKey(pid) || !Streams[pid].IsVideoStream || pid == ptsPid)
+                     .Where(pid => !activeStreams.ContainsKey(pid) || !activeStreams[pid].IsVideoStream || pid == ptsPid)
                      .Where(pid => _streamStates[pid].WindowPackets != 0 || _streamStates[pid].WindowBytes != 0))
         {
-            UpdateStreamBitrate(pid, ptsPid, pts, ptsDiff);
+            UpdateStreamBitrate(pid, ptsPid, pts, ptsDiff, hasPts);
         }
 
         foreach (var playlist in _playlists)
         {
-            var packetSeconds = playlist.StreamClips.Where(clip => clip.AngleIndex == 0).Sum(clip => clip.PacketSeconds);
+            var packetSeconds = playlist.StreamClips
+                .Where(clip => clip.AngleIndex == 0)
+                .Sum(clip => Math.Max(
+                    clip.PacketSeconds,
+                    TSPlaylistFile.IsDependentClipActive(clip.DependentStreamClip)
+                        ? clip.DependentStreamClip.PacketSeconds
+                        : 0));
 
             if (!(packetSeconds > 0)) continue;
 
@@ -390,35 +428,42 @@ public class TSStreamFile
         }
     }
 
-    private void UpdateStreamBitrate(ushort pid, ushort ptspid, BigInteger pts, BigInteger ptsDiff)
+    private void UpdateStreamBitrate(ushort pid, ushort ptspid, BigInteger pts, BigInteger ptsDiff, bool hasPts)
     {
         if (_playlists == null) return;
 
         var streamState = _streamStates[pid];
-        var streamTime = (double)pts / 90000;
-        var streamInterval = (double)ptsDiff / 90000;
+        var ptsTicks = (long)pts;
+        var streamTime = TSStreamClip.Convert90KHzToSeconds(pts);
+        var streamInterval = TSStreamClip.Convert90KHzToSeconds(ptsDiff);
         var streamOffset = streamTime + streamInterval;
 
-        foreach (var playlist in _playlists)
+        foreach (var entry in _playlistScanCache)
         {
-            foreach (var clip in playlist.StreamClips.Where(clip => clip.Name == Name)
-                         .Where(clip =>
-                             streamTime == 0 || streamTime >= clip.TimeIn && streamTime <= clip.TimeOut))
+            var playlist = entry.Playlist;
+            foreach (var clip in entry.AllMatchingClips)
             {
+                if (hasPts && clip.HasTimeRange && !clip.ContainsPtsTicks90KHz(ptsTicks))
+                    continue;
+
                 clip.PayloadBytes += streamState.WindowBytes;
                 clip.PacketCount += streamState.WindowPackets;
 
-                if (streamOffset > clip.TimeIn &&
-                    streamOffset - clip.TimeIn > clip.PacketSeconds)
+                var clampedOffset = clip.ClampEndTimestamp(streamOffset);
+                if (clampedOffset > clip.TimeIn &&
+                    clampedOffset - clip.TimeIn > clip.PacketSeconds)
                 {
-                    clip.PacketSeconds = streamOffset - clip.TimeIn;
+                    clip.PacketSeconds = clampedOffset - clip.TimeIn;
                 }
 
                 var playlistStreams = playlist.Streams;
-                if (clip.AngleIndex > 0 &&
-                    clip.AngleIndex < playlist.AngleStreams.Count + 1)
+                var effectiveAngleIndex = clip.IsDependentViewClip
+                    ? clip.PairedMainClip?.AngleIndex ?? 0
+                    : clip.AngleIndex;
+                if (effectiveAngleIndex > 0 &&
+                    effectiveAngleIndex < playlist.AngleStreams.Count + 1)
                 {
-                    playlistStreams = playlist.AngleStreams[clip.AngleIndex - 1];
+                    playlistStreams = playlist.AngleStreams[effectiveAngleIndex - 1];
                 }
 
                 if (!playlistStreams.ContainsKey(pid)) continue;
@@ -430,11 +475,17 @@ public class TSStreamFile
 
                 if (stream.IsVideoStream)
                 {
-                    stream.PacketSeconds += streamInterval;
+                    var effectiveInterval = clip.HasTimeRange
+                        ? Math.Max(0.0, clampedOffset - Math.Max(streamTime, clip.TimeIn))
+                        : streamInterval;
+                    stream.PacketSeconds += effectiveInterval;
 
-                    stream.ActiveBitRate = (long)Math.Round(
-                        stream.PayloadBytes * 8.0 /
-                        stream.PacketSeconds);
+                    if (stream.PacketSeconds > 0)
+                    {
+                        stream.ActiveBitRate = (long)Math.Round(
+                            stream.PayloadBytes * 8.0 /
+                            stream.PacketSeconds);
+                    }
                 }
 
                 if (stream.StreamType == TSStreamType.AC3_TRUE_HD_AUDIO && ((TSAudioStream)stream).CoreStream != null)
@@ -444,26 +495,25 @@ public class TSStreamFile
             }
         }
 
-        if (Streams.ContainsKey(pid))
+        if (ActiveStreams.TryGetValue(pid, out var activeStream))
         {
-            var stream = Streams[pid];
-            stream.PayloadBytes += streamState.WindowBytes;
-            stream.PacketCount += streamState.WindowPackets;
+            activeStream.PayloadBytes += streamState.WindowBytes;
+            activeStream.PacketCount += streamState.WindowPackets;
 
-            if (stream.IsVideoStream)
+            if (activeStream.IsVideoStream)
             {
                 var diag = new TSStreamDiagnostics
                 {
-                    Marker = (double)pts / 90000,
-                    Interval = (double)ptsDiff / 90000,
+                    Marker = streamTime,
+                    Interval = streamInterval,
                     Bytes = streamState.WindowBytes,
                     Packets = streamState.WindowPackets,
                     Tag = streamState.StreamTag
                 };
-                StreamDiagnostics[pid].Add(diag);
+                ActiveDiagnostics[pid].Add(diag);
                 streamState.StreamTag = null;
 
-                stream.PacketSeconds += streamInterval;
+                activeStream.PacketSeconds += streamInterval;
             }
         }
         streamState.WindowPackets = 0;
@@ -477,11 +527,20 @@ public class TSStreamFile
             return;
         }
 
-        _playlists = playlists;
+        var previousSize = Size;
+        var previousLength = Length;
+        var scanSucceeded = false;
         const int dataSize = 5242880;
         Stream fileStream = null;
         try
         {
+            _playlists = playlists;
+            _playlistScanCache = BuildPlaylistScanCache(playlists);
+            _stagedStreams = new Dictionary<ushort, TSStream>();
+            _stagedDiagnostics = new Dictionary<ushort, List<TSStreamDiagnostics>>();
+            _stagedLength = 0;
+            _streamStates.Clear();
+
             if (BDInfoLibSettings.EnableSSIF && InterleavedFile != null)
             {
                 if (InterleavedFile.FileInfo != null)
@@ -493,11 +552,6 @@ public class TSStreamFile
             }
 
             Size = 0;
-            Length = 0;
-
-            Streams.Clear();
-            _streamStates.Clear();
-            StreamDiagnostics.Clear();
 
             var parser = new TSPacketParser();
 
@@ -556,15 +610,34 @@ public class TSStreamFile
                             case 1:
                             {
                                 parser.PID |= buffer[i];
-                                parser.Stream = Streams.ContainsKey(parser.PID) ? Streams[parser.PID] : null;
+                                parser.Stream = ActiveStreams.TryGetValue(parser.PID, out var currentStream) ? currentStream : null;
                                 if (!_streamStates.ContainsKey(parser.PID))
                                 {
                                     _streamStates[parser.PID] = new TSStreamState();
                                 }
                                 parser.StreamState = _streamStates[parser.PID];
                                 parser.StreamState.TotalPackets++;
-                                parser.StreamState.WindowPackets++;
+                                if (parser.PayloadUnitStartIndicator == 1 &&
+                                    parser.Stream is { IsVideoStream: true } &&
+                                    parser.StreamState.PTSCount > 0)
+                                {
+                                    parser.StreamState.PendingPesPackets++;
+                                }
+                                else
+                                {
+                                    parser.StreamState.WindowPackets++;
+                                }
                                 parser.TotalPackets++;
+
+                                if (parser.PID == 0x1FFF && parser.HasActiveVideoPts)
+                                {
+                                    UpdateStreamBitrate(
+                                        0x1FFF,
+                                        parser.ActiveVideoPid,
+                                        parser.ActiveVideoPts,
+                                        ptsDiff: 0,
+                                        hasPts: true);
+                                }
                             }
                                 break;
 
@@ -600,6 +673,8 @@ public class TSStreamFile
 
                                         if (!isFullScan && isFinished)
                                         {
+                                            CompleteQuickScan();
+                                            scanSucceeded = true;
                                             return;
                                         }
                                     }
@@ -840,7 +915,7 @@ public class TSStreamFile
                                                     break;
                                                 }
 
-                                                if (!Streams.ContainsKey(streamPID))
+                                                if (!ActiveStreams.ContainsKey(streamPID))
                                                 {
                                                     var streamDescriptors = new List<TSDescriptor>();
                                                     var descEnd = k + 5 + streamInfoLength;
@@ -865,7 +940,7 @@ public class TSStreamFile
                                                     }
 
                                                     CreateStream(streamPID, streamType, streamDescriptors);
-                                                    if (Streams.TryGetValue(streamPID, out var createdStream) &&
+                                                    if (ActiveStreams.TryGetValue(streamPID, out var createdStream) &&
                                                         createdStream.IsGraphicsStream)
                                                     {
                                                         createdStream.IsInitialized = !isFullScan;
@@ -1118,6 +1193,8 @@ public class TSStreamFile
 
                                     if (!isFullScan && isFinished)
                                     {
+                                        CompleteQuickScan();
+                                        scanSucceeded = true;
                                         return;
                                     }
                                 }
@@ -1243,6 +1320,11 @@ public class TSStreamFile
                                             {
                                                 streamState.DTSParse = 10;
                                             }
+                                            else if (streamState.PendingPesPackets > 0)
+                                            {
+                                                streamState.WindowPackets += streamState.PendingPesPackets;
+                                                streamState.PendingPesPackets = 0;
+                                            }
                                             if (streamState.PESHeaderLength == 0)
                                             {
                                                 streamState.TransferState = true;
@@ -1260,7 +1342,7 @@ public class TSStreamFile
                                     {
                                         case 4:
                                             streamState.PTSTemp =
-                                                (streamState.Parse & 0xE) << 29;
+                                                ((ulong)(streamState.Parse & 0xE)) << 29;
 #if DEBUG && !BETA
                                             streamState.PESHeader[streamState.PESHeaderIndex++] = 
                                                 (byte)(streamState.Parse & 0xff);
@@ -1312,30 +1394,7 @@ public class TSStreamFile
                                                 streamState.PTSLast = streamState.PTS;
                                             }
 
-                                            // TODO: Frame reorder for streams encoded with b-pyramid > 0
-                                            streamState.PTSDiff = streamState.PTS - streamState.DTSPrev;
-
-                                            if (streamState.PTSCount > 0 &&
-                                                stream.IsVideoStream)
-                                            {
-                                                UpdateStreamBitrates(stream.PID, streamState.PTS, streamState.PTSDiff);
-                                                if (streamState.PTS < parser.PTSFirst)
-                                                {
-                                                    parser.PTSFirst = streamState.PTS;
-                                                }
-                                                if (streamState.PTS > parser.PTSLast)
-                                                {
-                                                    parser.PTSLast = streamState.PTS;
-                                                }
-                                                Length = (double)(parser.PTSLast - parser.PTSFirst) / 90000;
-                                            }
-
-                                            streamState.DTSPrev = streamState.PTS;
-                                            streamState.PTSCount++;
-                                            if (streamState.PESHeaderLength == 0)
-                                            {
-                                                streamState.TransferState = true;
-                                            }
+                                            CompletePesTimestamp(parser, stream, streamState, streamState.PTS);
                                             break;
                                     }
                                 }
@@ -1349,7 +1408,7 @@ public class TSStreamFile
                                     {
                                         case 9:
                                             streamState.PTSTemp =
-                                                (streamState.Parse & 0xE) << 29;
+                                                ((ulong)(streamState.Parse & 0xE)) << 29;
 #if DEBUG && !BETA
                                             streamState.PESHeader[streamState.PESHeaderIndex++] = 
                                                 (byte)(streamState.Parse & 0xFF);
@@ -1399,7 +1458,7 @@ public class TSStreamFile
 
                                         case 4:
                                             streamState.DTSTemp =
-                                                (streamState.Parse & 0xE) << 29;
+                                                ((ulong)(streamState.Parse & 0xE)) << 29;
 #if DEBUG && !BETA
                                             streamState.PESHeader[streamState.PESHeaderIndex++] = 
                                                 (byte)(streamState.Parse & 0xff);
@@ -1441,29 +1500,7 @@ public class TSStreamFile
                                                 (byte)(streamState.Parse & 0xff);
 #endif
 
-                                            // TODO: Frame reorder for streams encoded with b-pyramid > 0
-                                            streamState.PTSDiff = streamState.DTSTemp - streamState.DTSPrev;
-
-                                            if (streamState.PTSCount > 0 &&
-                                                stream.IsVideoStream)
-                                            {
-                                                UpdateStreamBitrates(stream.PID, streamState.DTSTemp, streamState.PTSDiff);
-                                                if (streamState.DTSTemp < parser.PTSFirst)
-                                                {
-                                                    parser.PTSFirst = streamState.DTSTemp;
-                                                }
-                                                if (streamState.DTSTemp > parser.PTSLast)
-                                                {
-                                                    parser.PTSLast = streamState.DTSTemp;
-                                                }
-                                                Length = (double)(parser.PTSLast - parser.PTSFirst) / 90000;
-                                            }
-                                            streamState.DTSPrev = streamState.DTSTemp;
-                                            streamState.PTSCount++;
-                                            if (streamState.PESHeaderLength == 0)
-                                            {
-                                                streamState.TransferState = true;
-                                            }
+                                            CompletePesTimestamp(parser, stream, streamState, streamState.DTSTemp);
                                             break;
                                     }
                                 }
@@ -1514,88 +1551,8 @@ public class TSStreamFile
                 return;
             }
 
-            foreach (var stream in Streams.Values.Where(stream => stream.IsVideoStream))
-            {
-                if (!_streamStates.TryGetValue(stream.PID, out var streamState) ||
-                    !streamState.TransferState)
-                {
-                    if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO, IsInitialized: false } hevcStream)
-                    {
-                        TSCodecHEVC.CompleteStreamAtEof(hevcStream);
-                    }
-                    continue;
-                }
-
-                streamState.TransferState = false;
-                var shouldFlush = streamState.IsUnspecifiedLengthPes &&
-                                  streamState.StreamBuffer.Length > 0;
-                streamState.IsUnspecifiedLengthPes = false;
-
-                if (shouldFlush)
-                {
-                    streamState.TransferCount++;
-                    ScanStream(
-                        stream,
-                        streamState,
-                        streamState.StreamBuffer,
-                        isFullScan,
-                        isEndOfStream: true);
-                }
-                else
-                {
-                    streamState.StreamTag = null;
-                    streamState.StreamBuffer.Reset();
-                    if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO, IsInitialized: false } hevcStream)
-                    {
-                        TSCodecHEVC.CompleteStreamAtEof(hevcStream);
-                    }
-                }
-            }
-
-            foreach (var stream in Streams.Values)
-            {
-                switch (stream)
-                {
-                    case TSAudioStream { StreamType: TSStreamType.AC3_PLUS_AUDIO, IsInitialized: false } ac3PlusStream:
-                        TSCodecAC3.CompleteStreamAtEof(ac3PlusStream);
-                        break;
-                    case TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO, IsInitialized: false } trueHdStream:
-                        TSCodecTrueHD.CompleteStreamAtEof(trueHdStream);
-                        break;
-                    case TSAudioStream { StreamType: TSStreamType.DTS_AUDIO, IsInitialized: false } dtsStream:
-                        TSCodecDTS.CompleteStreamAtEof(dtsStream);
-                        break;
-                    case TSAudioStream
-                    {
-                        StreamType: TSStreamType.DTS_HD_AUDIO
-                            or TSStreamType.DTS_HD_MASTER_AUDIO
-                            or TSStreamType.DTS_HD_SECONDARY_AUDIO,
-                        IsInitialized: false
-                    } dtsHdStream:
-                        TSCodecDTSHD.CompleteStreamAtEof(dtsHdStream);
-                        break;
-                }
-            }
-
-            // TODO: Frame reorder for streams encoded with b-pyramid > 0
-            BigInteger ptsLast = 0;
-            BigInteger ptsDiff = 0;
-            foreach (var stream in Streams.Values.Where(stream => stream.IsVideoStream))
-            {
-                if (_streamStates.ContainsKey(stream.PID) &&
-                    _streamStates[stream.PID].PTSLast > ptsLast)
-                {
-                    ptsLast = _streamStates[stream.PID].PTSLast;
-                    ptsDiff = ptsLast - _streamStates[stream.PID].DTSPrev;
-                }
-                UpdateStreamBitrates(stream.PID, ptsLast, ptsDiff);
-            }
-
-            SyncAvcMetadata();
-            SyncHevcMetadata();
-            SyncTrueHdMetadata();
-            SyncDtsMetadata();
-            SyncDtsHdMetadata();
+            CompleteScanAtEof(isFullScan);
+            scanSucceeded = true;
         }
         catch (ThreadInterruptedException)
         {
@@ -1605,8 +1562,257 @@ public class TSStreamFile
         }
         finally
         {
+            if (!scanSucceeded)
+            {
+                Size = previousSize;
+                Length = previousLength;
+            }
+
+            _stagedStreams = null;
+            _stagedDiagnostics = null;
+            _streamStates.Clear();
+            _playlists = null;
+            _playlistScanCache = [];
             fileStream?.Close();
         }
+    }
+
+    private void CompletePesTimestamp(
+        TSPacketParser parser,
+        TSStream stream,
+        TSStreamState streamState,
+        BigInteger decodeTimestamp)
+    {
+        if (streamState.PTSCount > 0)
+        {
+            var delta = decodeTimestamp - streamState.DTSPrev;
+            if (delta > 0)
+            {
+                streamState.PTSDiff = delta;
+            }
+
+            if (stream.IsVideoStream)
+            {
+                UpdateStreamBitrates(stream.PID, streamState.PTSPrev, streamState.PTSDiff);
+                if (streamState.PTSPrev < parser.PTSFirst)
+                {
+                    parser.PTSFirst = streamState.PTSPrev;
+                }
+                if (streamState.PTS < parser.PTSFirst)
+                {
+                    parser.PTSFirst = streamState.PTS;
+                }
+                if (streamState.PTSPrev > parser.PTSLast)
+                {
+                    parser.PTSLast = streamState.PTSPrev;
+                }
+                if (streamState.PTS > parser.PTSLast)
+                {
+                    parser.PTSLast = streamState.PTS;
+                }
+                _stagedLength = TSStreamClip.Convert90KHzToSeconds(parser.PTSLast - parser.PTSFirst);
+            }
+        }
+
+        if (streamState.PendingPesPackets > 0)
+        {
+            streamState.WindowPackets += streamState.PendingPesPackets;
+            streamState.PendingPesPackets = 0;
+        }
+
+        streamState.PTSPrev = streamState.PTS;
+        streamState.DTSPrev = decodeTimestamp;
+        streamState.PTSCount++;
+
+        if (stream.IsVideoStream)
+        {
+            parser.ActiveVideoPid = stream.PID;
+            parser.ActiveVideoPts = streamState.PTS;
+            parser.HasActiveVideoPts = true;
+        }
+
+        if (streamState.PESHeaderLength == 0)
+        {
+            streamState.TransferState = true;
+        }
+    }
+
+    private void CompleteQuickScan()
+    {
+        SyncAllStreamMetadataToPlaylists();
+        PublishStagedScanResults();
+    }
+
+    private void CompleteScanAtEof(bool isFullScan)
+    {
+        var activeStreams = ActiveStreams;
+        foreach (var stream in activeStreams.Values.Where(stream => stream.IsVideoStream))
+        {
+            if (!_streamStates.TryGetValue(stream.PID, out var streamState) ||
+                !streamState.TransferState)
+            {
+                CompleteUninitializedVideoStreamAtEof(stream);
+                continue;
+            }
+
+            streamState.TransferState = false;
+            var shouldFlush = streamState.IsUnspecifiedLengthPes &&
+                              streamState.StreamBuffer.Length > 0;
+            streamState.IsUnspecifiedLengthPes = false;
+
+            if (shouldFlush)
+            {
+                streamState.TransferCount++;
+                ScanStream(
+                    stream,
+                    streamState,
+                    streamState.StreamBuffer,
+                    isFullScan,
+                    isEndOfStream: true);
+            }
+            else
+            {
+                streamState.StreamTag = null;
+                streamState.StreamBuffer.Reset();
+                CompleteUninitializedVideoStreamAtEof(stream);
+            }
+        }
+
+        foreach (var stream in activeStreams.Values)
+        {
+            switch (stream)
+            {
+                case TSAudioStream { StreamType: TSStreamType.AC3_PLUS_AUDIO, IsInitialized: false } ac3PlusStream:
+                    TSCodecAC3.CompleteStreamAtEof(ac3PlusStream);
+                    break;
+                case TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO, IsInitialized: false } trueHdStream:
+                    TSCodecTrueHD.CompleteStreamAtEof(trueHdStream);
+                    break;
+                case TSAudioStream { StreamType: TSStreamType.DTS_AUDIO, IsInitialized: false } dtsStream:
+                    TSCodecDTS.CompleteStreamAtEof(dtsStream);
+                    break;
+                case TSAudioStream
+                {
+                    StreamType: TSStreamType.DTS_HD_AUDIO
+                        or TSStreamType.DTS_HD_MASTER_AUDIO
+                        or TSStreamType.DTS_HD_SECONDARY_AUDIO,
+                    IsInitialized: false
+                } dtsHdStream:
+                    TSCodecDTSHD.CompleteStreamAtEof(dtsHdStream);
+                    break;
+            }
+        }
+
+        BigInteger fallbackPts = 0;
+        BigInteger fallbackDiff = 0;
+        var hasFallbackPts = false;
+        foreach (var stream in activeStreams.Values.Where(stream => stream.IsVideoStream))
+        {
+            var framePts = fallbackPts;
+            var frameDiff = fallbackDiff;
+            var hasFramePts = hasFallbackPts;
+            if (_streamStates.TryGetValue(stream.PID, out var streamState))
+            {
+                if (streamState.PTSCount > 0)
+                {
+                    hasFramePts = true;
+                    framePts = streamState.PTSPrev;
+                    frameDiff = streamState.PTSDiff > 0
+                        ? streamState.PTSDiff
+                        : DeriveSingleFrameDurationTicks(stream);
+                }
+                else if (streamState.PTSLast > fallbackPts)
+                {
+                    framePts = streamState.PTSLast;
+                    frameDiff = DeriveSingleFrameDurationTicks(stream);
+                }
+
+                if (streamState.PTSCount > 0 && (!hasFallbackPts || streamState.PTSLast > fallbackPts))
+                {
+                    hasFallbackPts = true;
+                    fallbackPts = streamState.PTSLast;
+                    fallbackDiff = frameDiff;
+                }
+            }
+
+            UpdateStreamBitrates(stream.PID, framePts, frameDiff, hasFramePts);
+        }
+
+        SyncAllStreamMetadataToPlaylists();
+        PublishStagedScanResults();
+    }
+
+    private void PublishStagedScanResults()
+    {
+        if (_stagedStreams != null)
+        {
+            Streams = _stagedStreams;
+            _stagedStreams = null;
+        }
+
+        if (_stagedDiagnostics != null)
+        {
+            StreamDiagnostics = _stagedDiagnostics;
+            _stagedDiagnostics = null;
+        }
+
+        Length = _stagedLength;
+    }
+
+    private static void CompleteUninitializedVideoStreamAtEof(TSStream stream)
+    {
+        if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO, IsInitialized: false } hevcStream)
+        {
+            TSCodecHEVC.CompleteStreamAtEof(hevcStream);
+        }
+        else if (stream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO, IsInitialized: false } mvcStream)
+        {
+            TSCodecMVC.CompleteStreamAtEof(mvcStream);
+        }
+    }
+
+    private List<PlaylistScanClips> BuildPlaylistScanCache(List<TSPlaylistFile> playlists)
+    {
+        var cache = new List<PlaylistScanClips>(playlists.Count);
+        foreach (var playlist in playlists)
+        {
+            if (playlist == null)
+                continue;
+
+            var hasClips = playlist.StreamClips.Count > 0 || playlist.DependentStreamClips.Count > 0;
+            var allClips = playlist.GetMatchingStreamClips(Name);
+            var mainAngleClips = hasClips ? playlist.GetMatchingStreamClips(Name, angleIndex: 0) : null;
+            var angleClips = new List<TSStreamClip>[playlist.AngleStreams.Count];
+            for (var i = 0; i < angleClips.Length; i++)
+            {
+                angleClips[i] = hasClips ? playlist.GetMatchingStreamClips(Name, angleIndex: i + 1) : null;
+            }
+
+            cache.Add(new PlaylistScanClips(playlist, allClips, mainAngleClips, angleClips));
+        }
+
+        return cache;
+    }
+
+    private void SyncAllStreamMetadataToPlaylists()
+    {
+        SyncAvcMetadata();
+        SyncMvcMetadata();
+        SyncHevcMetadata();
+        SyncTrueHdMetadata();
+        SyncDtsMetadata();
+        SyncDtsHdMetadata();
+    }
+
+    private static BigInteger DeriveSingleFrameDurationTicks(TSStream stream)
+    {
+        if (stream is TSVideoStream { FrameRateEnumerator: > 0, FrameRateDenominator: > 0 } videoStream)
+        {
+            return (BigInteger)Math.Round(
+                TSStreamClip.TicksPerSecond90KHz * videoStream.FrameRateDenominator / videoStream.FrameRateEnumerator);
+        }
+
+        return 0;
     }
 
     private void CreateStream(ushort streamPID, byte streamType, List<TSDescriptor> streamDescriptors)
@@ -1658,16 +1864,18 @@ public class TSStreamFile
                 break;
         }
 
-        if (stream != null && !Streams.ContainsKey(streamPID))
+        var activeStreams = ActiveStreams;
+        if (stream != null && !activeStreams.ContainsKey(streamPID))
         {
             stream.PID = streamPID;
             stream.StreamType = (TSStreamType)streamType;
             stream.Descriptors = streamDescriptors;
-            Streams[stream.PID] = stream;
+            activeStreams[stream.PID] = stream;
         }
-        if (!StreamDiagnostics.ContainsKey(streamPID))
+        var activeDiagnostics = ActiveDiagnostics;
+        if (!activeDiagnostics.ContainsKey(streamPID))
         {
-            StreamDiagnostics[streamPID] = new List<TSStreamDiagnostics>();
+            activeDiagnostics[streamPID] = new List<TSStreamDiagnostics>();
         }
     }
 
@@ -1684,7 +1892,7 @@ public class TSStreamFile
             return;
         }
 
-        foreach (var stream in Streams.Values)
+        foreach (var stream in ActiveStreams.Values)
         {
             if (stream is TSVideoStream { StreamType: TSStreamType.AVC_VIDEO } clipVideo)
             {
@@ -1724,6 +1932,77 @@ public class TSStreamFile
         }
     }
 
+    private void SyncMvcMetadata(TSVideoStream singleStream = null)
+    {
+        if (_playlists == null)
+        {
+            return;
+        }
+
+        if (singleStream != null)
+        {
+            SyncMvcStreamToPlaylists(singleStream);
+            return;
+        }
+
+        foreach (var stream in ActiveStreams.Values)
+        {
+            if (stream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } clipVideo)
+            {
+                SyncMvcStreamToPlaylists(clipVideo);
+            }
+        }
+    }
+
+    private void SyncMvcStreamToPlaylists(TSVideoStream clipVideo)
+    {
+        if (clipVideo is not { StreamType: TSStreamType.MVC_VIDEO })
+        {
+            return;
+        }
+
+        foreach (var entry in _playlistScanCache)
+        {
+            var playlist = entry.Playlist;
+            if (entry.MainAngleClips is not { Count: 0 } &&
+                playlist.Streams.TryGetValue(clipVideo.PID, out var playlistStream) &&
+                playlistStream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } playlistVideo)
+            {
+                if (playlist.MvcOffsetSequenceCount > 0)
+                    TSCodecMVC.ApplyContainerOffsetSequenceCount(playlistVideo, playlist.MvcOffsetSequenceCount);
+                TSCodecMVC.SyncToPlaylistStream(
+                    clipVideo,
+                    playlistVideo,
+                    entry.MainAngleClips,
+                    Name);
+            }
+
+            for (var angleIdx = 0; angleIdx < playlist.AngleStreams.Count; angleIdx++)
+            {
+                var angleClips = angleIdx < entry.AngleClips.Length
+                    ? entry.AngleClips[angleIdx]
+                    : (playlist.StreamClips.Count > 0 || playlist.DependentStreamClips.Count > 0
+                        ? playlist.GetMatchingStreamClips(Name, angleIndex: angleIdx + 1)
+                        : null);
+                if (angleClips is { Count: 0 })
+                    continue;
+
+                var angleDict = playlist.AngleStreams[angleIdx];
+                if (angleDict.TryGetValue(clipVideo.PID, out var angleStream) &&
+                    angleStream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } angleVideo)
+                {
+                    if (playlist.MvcOffsetSequenceCount > 0)
+                        TSCodecMVC.ApplyContainerOffsetSequenceCount(angleVideo, playlist.MvcOffsetSequenceCount);
+                    TSCodecMVC.SyncToPlaylistStream(
+                        clipVideo,
+                        angleVideo,
+                        angleClips,
+                        Name);
+                }
+            }
+        }
+    }
+
     private void SyncTrueHdMetadata(TSAudioStream singleStream = null)
     {
         if (_playlists == null)
@@ -1737,7 +2016,7 @@ public class TSStreamFile
             return;
         }
 
-        foreach (var stream in Streams.Values)
+        foreach (var stream in ActiveStreams.Values)
         {
             if (stream is TSAudioStream { StreamType: TSStreamType.AC3_TRUE_HD_AUDIO } clipAudio)
             {
@@ -1790,7 +2069,7 @@ public class TSStreamFile
             return;
         }
 
-        foreach (var stream in Streams.Values)
+        foreach (var stream in ActiveStreams.Values)
         {
             if (stream is TSAudioStream { StreamType: TSStreamType.DTS_AUDIO } clipAudio)
             {
@@ -1843,7 +2122,7 @@ public class TSStreamFile
             return;
         }
 
-        foreach (var stream in Streams.Values)
+        foreach (var stream in ActiveStreams.Values)
         {
             if (stream is TSAudioStream
                 {
@@ -1898,8 +2177,9 @@ public class TSStreamFile
 
     private void SyncHevcMetadata()
     {
+        var activeStreams = ActiveStreams;
         TSVideoStream baseHevc = null;
-        foreach (var stream in Streams.Values)
+        foreach (var stream in activeStreams.Values)
         {
             if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } videoStream &&
                 !TSCodecHEVC.IsDolbyVisionStream(videoStream))
@@ -1911,7 +2191,7 @@ public class TSStreamFile
 
         if (baseHevc != null)
         {
-            foreach (var stream in Streams.Values)
+            foreach (var stream in activeStreams.Values)
             {
                 if (stream is TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } videoStream &&
                     !ReferenceEquals(videoStream, baseHevc) &&
@@ -1934,7 +2214,7 @@ public class TSStreamFile
                 continue;
             }
 
-            foreach (var stream in Streams.Values)
+            foreach (var stream in activeStreams.Values)
             {
                 if (stream is not TSVideoStream { StreamType: TSStreamType.HEVC_VIDEO } clipVideo)
                 {

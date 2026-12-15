@@ -17,7 +17,9 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 //=============================================================================
 
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Text;
 using BDInfoLib.BDROM.IO;
 
 // ReSharper disable UnusedVariable
@@ -25,8 +27,32 @@ using BDInfoLib.BDROM.IO;
 
 namespace BDInfoLib.BDROM;
 
+public sealed record TSSubPlayItemEntry(
+    string ClipName,
+    string ClipInfoName,
+    string CodecId,
+    double TimeIn,
+    double TimeOut,
+    ushort SyncPlayItemId,
+    double SyncStartTime = 0);
+
+public sealed record TSSubPathExtensionEntry(
+    byte SubPathType,
+    bool IsRepeatSubPath,
+    IReadOnlyList<TSSubPlayItemEntry> SubPlayItems);
+
 public class TSPlaylistFile
 {
+    private sealed record PlayItemStnLayout(
+        double RelativeLength,
+        IReadOnlyList<ushort> VideoPids,
+        int VideoCount,
+        IReadOnlyList<ushort> PgTextPids,
+        int PgTextCount,
+        IReadOnlyList<ushort> IgPids,
+        int IgCount,
+        int SecondaryVideoCount);
+
     private readonly IFileInfo _fileInfo;
     public string FileType;
     public bool IsInitialized;
@@ -37,12 +63,21 @@ public class TSPlaylistFile
     public bool IsCustom;
 
     public bool MVCBaseViewR;
+    public bool FixedOffsetDuringPopUp;
+    public bool Has3DExtension;
+    public int MvcOffsetSequenceCount;
 
     public List<double> Chapters = new();
 
     public Dictionary<ushort, TSStream> Streams = new();
     public Dictionary<ushort, TSStream> PlaylistStreams = new();
+    public Dictionary<ushort, TSStream> DependentPlaylistStreams = new();
+    public List<TSSubPathExtensionEntry> SubPathExtensions = new();
+    private readonly List<TSStreamClipFile> _dependentSubPathClipFiles = new();
+    internal Dictionary<ushort, byte> StreamOffsetSequenceIds { get; } = new();
+    internal HashSet<ushort> StereoscopicGraphicsPids { get; } = new();
     public List<TSStreamClip> StreamClips = new();
+    public List<TSStreamClip> DependentStreamClips = new();
     public List<Dictionary<ushort, TSStream>> AngleStreams = new();
     public List<Dictionary<double, TSStreamClip>> AngleClips = new();
     public int AngleCount;
@@ -110,7 +145,24 @@ public class TSPlaylistFile
     {
         get
         {
-            return StreamClips.Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.FileSize);
+            var baseSize = StreamClips.Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.FileSize);
+            var depSize = GetActiveDependentStreamClips()
+                .Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.FileSize);
+            return baseSize + depSize;
+        }
+    }
+
+    public ulong EstimatedSize
+    {
+        get
+        {
+            var enableSsif = BDInfoLibSettings.EnableSSIF;
+            var baseSize = StreamClips.Aggregate<TSStreamClip, ulong>(
+                0,
+                (current, clip) => current + (clip?.GetEstimatedSize(enableSsif) ?? 0));
+            var depSize = GetActiveDependentStreamClips()
+                .Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.FileSize);
+            return baseSize + depSize;
         }
     }
     public double TotalLength
@@ -133,7 +185,12 @@ public class TSPlaylistFile
     {
         get
         {
-            return StreamClips.Where(clip => clip.AngleIndex == 0).Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.PacketSize);
+            var baseSize = StreamClips.Where(clip => clip.AngleIndex == 0)
+                .Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.PacketSize);
+            var depSize = GetActiveDependentStreamClips()
+                .Where(clip => (clip.PairedMainClip?.AngleIndex ?? 0) == 0)
+                .Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.PacketSize);
+            return baseSize + depSize;
         }
     }
 
@@ -141,7 +198,10 @@ public class TSPlaylistFile
     {
         get
         {
-            return StreamClips.Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.PacketSize);
+            var baseSize = StreamClips.Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.PacketSize);
+            var depSize = GetActiveDependentStreamClips()
+                .Aggregate<TSStreamClip, ulong>(0, (current, clip) => current + clip.PacketSize);
+            return baseSize + depSize;
         }
     }
 
@@ -182,7 +242,17 @@ public class TSPlaylistFile
         try
         {
             Streams.Clear();
+            PlaylistStreams.Clear();
+            DependentPlaylistStreams.Clear();
+            SubPathExtensions.Clear();
+            _dependentSubPathClipFiles.Clear();
+            StreamOffsetSequenceIds.Clear();
+            StereoscopicGraphicsPids.Clear();
+            FixedOffsetDuringPopUp = false;
+            Has3DExtension = false;
+            MvcOffsetSequenceCount = 0;
             StreamClips.Clear();
+            DependentStreamClips.Clear();
 
             fileStream = _fileInfo.OpenRead();
             fileReader = new BinaryReader(fileStream!);
@@ -218,6 +288,7 @@ public class TSPlaylistFile
             var subitemCount = ReadInt16(data, ref pos);
 
             var chapterClips = new List<TSStreamClip>();
+            var playItemStnLayouts = new List<PlayItemStnLayout>(itemCount);
             for (var itemIndex = 0; itemIndex < itemCount; itemIndex++)
             {
                 var itemStart = pos;
@@ -254,11 +325,11 @@ public class TSPlaylistFile
 
                 var inTime = ReadInt32(data, ref pos);
                 if (inTime < 0) inTime &= 0x7FFFFFFF;
-                var timeIn = (double)inTime / 45000;
+                var timeIn = TSStreamClip.Convert45KHzToSeconds(inTime);
 
                 var outTime = ReadInt32(data, ref pos);
                 if (outTime < 0) outTime &= 0x7FFFFFFF;
-                var timeOut = (double)outTime / 45000;
+                var timeOut = TSStreamClip.Convert45KHzToSeconds(outTime);
 
                 var streamClip = new TSStreamClip(streamFile, streamClipFile)
                 {
@@ -337,9 +408,14 @@ public class TSPlaylistFile
                     $"{Name} : {streamFileName} -> V:{streamCountVideo} A:{streamCountAudio} PG:{streamCountPg} IG:{streamCountIg} 2A:{streamCountSecondaryAudio} 2V:{streamCountSecondaryVideo} PIP:{streamCountPip}");
 #endif
 
+                var itemVideoPids = new List<ushort>(streamCountVideo);
+                var itemPgPids = new List<ushort>(streamCountPg);
+                var itemIgPids = new List<ushort>(streamCountIg);
+
                 for (var i = 0; i < streamCountVideo; i++)
                 {
                     var stream = CreatePlaylistStream(data, ref pos);
+                    itemVideoPids.Add(stream?.PID ?? 0);
                     if (stream == null) continue;
                     if (!PlaylistStreams.ContainsKey(stream.PID) || streamClip.RelativeLength > 0.01)
                         PlaylistStreams[stream.PID] = stream;
@@ -355,6 +431,7 @@ public class TSPlaylistFile
                 for (var i = 0; i < streamCountPg; i++)
                 {
                     var stream = CreatePlaylistStream(data, ref pos);
+                    itemPgPids.Add(stream?.PID ?? 0);
                     if (stream == null) continue;
 
                     if (!PlaylistStreams.ContainsKey(stream.PID) || streamClip.RelativeLength > 0.01)
@@ -363,6 +440,7 @@ public class TSPlaylistFile
                 for (var i = 0; i < streamCountIg; i++)
                 {
                     var stream = CreatePlaylistStream(data, ref pos);
+                    itemIgPids.Add(stream?.PID ?? 0);
                     if (stream == null) continue;
 
                     if (!PlaylistStreams.ContainsKey(stream.PID) || streamClip.RelativeLength > 0.01)
@@ -399,6 +477,16 @@ public class TSPlaylistFile
                 }
                 */
 
+                playItemStnLayouts.Add(new PlayItemStnLayout(
+                    RelativeLength: streamClip.RelativeLength,
+                    VideoPids: itemVideoPids,
+                    VideoCount: streamCountVideo,
+                    PgTextPids: itemPgPids,
+                    PgTextCount: streamCountPg,
+                    IgPids: itemIgPids,
+                    IgCount: streamCountIg,
+                    SecondaryVideoCount: streamCountSecondaryVideo));
+
                 pos += itemLength - (pos - itemStart) + 2;
             }
 
@@ -421,9 +509,9 @@ public class TSPlaylistFile
 
                     var streamClip = chapterClips[streamFileIndex];
 
-                    var chapterSeconds = (double)chapterTime / 45000;
+                    var chapterSeconds = TSStreamClip.Convert45KHzToSeconds(chapterTime);
 
-                    var relativeSeconds = chapterSeconds - streamClip.TimeIn + streamClip.RelativeTimeIn;
+                    var relativeSeconds = streamClip.MapToPlaylistTime(chapterSeconds);
 
                     // TODO: Ignore short last chapter?
                     if (TotalLength - relativeSeconds > 1.0)
@@ -437,6 +525,33 @@ public class TSPlaylistFile
                     // TODO: Handle other chapter types?
                 }
                 pos += 14;
+            }
+
+            if (extensionsOffset > 0 && extensionsOffset < data.Length)
+            {
+                TSBdmvExtensionData.Parse(
+                    data,
+                    extensionsOffset,
+                    (id1, id2, entryData) =>
+                    {
+                        if (id1 != 2)
+                            return;
+
+                        switch (id2)
+                        {
+                            case 1:
+                                ParseStnTableSs(entryData, playItemStnLayouts);
+                                break;
+                            case 2:
+                                ParseSubPathEntriesExtension(entryData, streamFiles, streamClipFiles, chapterClips);
+                                break;
+                        }
+                    });
+            }
+
+            if (Has3DExtension && BDROM != null)
+            {
+                BDROM.Is3D = true;
             }
         }
         finally
@@ -517,9 +632,6 @@ public class TSPlaylistFile
         switch (streamType)
         {
             case TSStreamType.MVC_VIDEO:
-                // TODO
-                break;
-
             case TSStreamType.HEVC_VIDEO:
             case TSStreamType.AVC_VIDEO:
             case TSStreamType.MPEG1_VIDEO:
@@ -622,6 +734,622 @@ public class TSPlaylistFile
         return stream;
     }
 
+    // BD-ROM Part 3 ExtensionData ID1 = 2, ID2 = 1: STN_table_SS()
+    private void ParseStnTableSs(
+        ReadOnlySpan<byte> entryData,
+        IReadOnlyList<PlayItemStnLayout> playItemLayouts)
+    {
+        if (entryData.Length < 4 || playItemLayouts.Count == 0)
+            return;
+
+        Has3DExtension = true;
+
+        var pos = 0;
+        if (!DoesPerPlayItemFramingMatch(entryData, startOffset: 0, playItemLayouts.Count) &&
+            DoesPerPlayItemFramingMatch(entryData, startOffset: 4, playItemLayouts.Count))
+        {
+            pos = 4;
+        }
+
+        for (var itemIndex = 0; itemIndex < playItemLayouts.Count; itemIndex++)
+        {
+            if (pos + 2 > entryData.Length)
+                break;
+
+            var itemSsLength = BinaryPrimitives.ReadUInt16BigEndian(entryData.Slice(pos, 2));
+            pos += 2;
+            if (itemSsLength == 0)
+                continue;
+
+            if (pos + itemSsLength > entryData.Length)
+                break;
+
+            var itemSpan = entryData.Slice(pos, itemSsLength);
+            pos += itemSsLength;
+
+            if (itemSpan.Length < 2)
+                continue;
+
+            if ((itemSpan[0] & 0x80) != 0)
+                FixedOffsetDuringPopUp = true;
+
+            var layout = playItemLayouts[itemIndex];
+            var innerPos = 2;
+
+            // 1. Primary video dependent-view blocks (SS_dependent_view_block)
+            for (var v = 0; v < layout.VideoCount; v++)
+            {
+                if (!TryParsePlaylistStreamFromSpan(itemSpan, ref innerPos, out var depStream))
+                    break;
+
+                if (innerPos + 2 > itemSpan.Length)
+                    break;
+
+                var numOffsetSeqs = itemSpan[innerPos + 1] & 0x3F;
+                innerPos += 2;
+
+                if (numOffsetSeqs > MvcOffsetSequenceCount)
+                    MvcOffsetSequenceCount = numOffsetSeqs;
+
+                if (depStream == null)
+                    continue;
+
+                if (!DependentPlaylistStreams.ContainsKey(depStream.PID) || layout.RelativeLength > 0.01)
+                    DependentPlaylistStreams[depStream.PID] = depStream;
+
+                if (!PlaylistStreams.ContainsKey(depStream.PID) || layout.RelativeLength > 0.01)
+                    PlaylistStreams[depStream.PID] = depStream.Clone();
+            }
+
+            // 2. PG / TextST 3D-Plane offset sequence assignments
+            for (var k = 0; k < layout.PgTextCount; k++)
+            {
+                if (innerPos + 2 > itemSpan.Length)
+                    break;
+
+                var offsetSeqId = itemSpan[innerPos++];
+                var pgFlags = itemSpan[innerPos++];
+                var isSsPg = (pgFlags & 0x40) != 0;
+                var isTopAs = (pgFlags & 0x20) != 0;
+                var isBottomAs = (pgFlags & 0x10) != 0;
+
+                if (isSsPg && !TrySkipStereoStreamGroup(itemSpan, ref innerPos, entryCount: 2))
+                    break;
+                if (isTopAs && !TrySkipStereoStreamGroup(itemSpan, ref innerPos, entryCount: 1))
+                    break;
+                if (isBottomAs && !TrySkipStereoStreamGroup(itemSpan, ref innerPos, entryCount: 1))
+                    break;
+
+                var pgPid = k < layout.PgTextPids.Count ? layout.PgTextPids[k] : (ushort)0;
+                if (pgPid == 0)
+                    continue;
+
+                if (offsetSeqId != 0xFF && offsetSeqId < 64)
+                {
+                    if (!StreamOffsetSequenceIds.ContainsKey(pgPid) || layout.RelativeLength > 0.01)
+                        StreamOffsetSequenceIds[pgPid] = offsetSeqId;
+                    ApplyOffsetSequenceToStream(PlaylistStreams.GetValueOrDefault(pgPid), offsetSeqId, isSsPg);
+                }
+                else if (isSsPg)
+                {
+                    StereoscopicGraphicsPids.Add(pgPid);
+                    ApplyOffsetSequenceToStream(PlaylistStreams.GetValueOrDefault(pgPid), -1, isStereoscopic: true);
+                }
+
+                if (isSsPg)
+                    StereoscopicGraphicsPids.Add(pgPid);
+            }
+
+            // 3. IG 3D-Plane offset sequence assignments
+            var flatIgEntryIsTwoBytes = layout.SecondaryVideoCount == 0 &&
+                                        layout.IgCount > 0 &&
+                                        itemSpan.Length - innerPos == 2 * layout.IgCount;
+            for (var l = 0; l < layout.IgCount; l++)
+            {
+                if (innerPos + 2 > itemSpan.Length)
+                    break;
+
+                var igOffsetSeqId = itemSpan[innerPos++];
+                _ = itemSpan[innerPos++]; // IG_plane_offset_direction/value_during_BB_video
+                var isSsIg = false;
+
+                if (!flatIgEntryIsTwoBytes)
+                {
+                    if (innerPos + 2 > itemSpan.Length)
+                        break;
+
+                    var igFlags = itemSpan[innerPos];
+                    innerPos += 2;
+                    isSsIg = (igFlags & 0x80) != 0 || (igFlags & 0x01) != 0;
+                    if (isSsIg && !TrySkipStereoStreamGroup(itemSpan, ref innerPos, entryCount: 2))
+                        break;
+                }
+
+                var igPid = l < layout.IgPids.Count ? layout.IgPids[l] : (ushort)0;
+                if (igPid == 0)
+                    continue;
+
+                if (igOffsetSeqId != 0xFF && igOffsetSeqId < 64)
+                {
+                    if (!StreamOffsetSequenceIds.ContainsKey(igPid) || layout.RelativeLength > 0.01)
+                        StreamOffsetSequenceIds[igPid] = igOffsetSeqId;
+                    ApplyOffsetSequenceToStream(PlaylistStreams.GetValueOrDefault(igPid), igOffsetSeqId, isSsIg);
+                }
+                else if (isSsIg)
+                {
+                    StereoscopicGraphicsPids.Add(igPid);
+                    ApplyOffsetSequenceToStream(PlaylistStreams.GetValueOrDefault(igPid), -1, isStereoscopic: true);
+                }
+
+                if (isSsIg)
+                    StereoscopicGraphicsPids.Add(igPid);
+            }
+        }
+    }
+
+    private static bool DoesPerPlayItemFramingMatch(ReadOnlySpan<byte> data, int startOffset, int playItemCount)
+    {
+        if (startOffset < 0 || startOffset > data.Length)
+            return false;
+
+        var pos = startOffset;
+        for (var i = 0; i < playItemCount; i++)
+        {
+            if (pos + 2 > data.Length)
+                return false;
+
+            var len = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos, 2));
+            pos += 2 + len;
+            if (pos > data.Length)
+                return false;
+        }
+
+        // Allow up to 3 trailing 0x00 alignment bytes at the end of the ExtensionData payload block.
+        if (data.Length - pos > 3)
+            return false;
+
+        for (var k = pos; k < data.Length; k++)
+        {
+            if (data[k] != 0)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryParsePlaylistStreamFromSpan(
+        ReadOnlySpan<byte> data,
+        ref int pos,
+        out TSStream stream)
+    {
+        stream = null;
+        if (pos + 2 > data.Length)
+            return false;
+
+        int headerLength = data[pos++];
+        if (headerLength < 1 || pos + headerLength >= data.Length)
+            return false;
+
+        var headerPos = pos;
+        int headerType = data[pos++];
+        ushort pid = 0;
+
+        switch (headerType)
+        {
+            case 1 when pos + 2 <= headerPos + headerLength:
+                pid = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos, 2));
+                break;
+            case 2 or 4 when pos + 4 <= headerPos + headerLength:
+                pid = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 2, 2));
+                break;
+            case 3 when pos + 3 <= headerPos + headerLength:
+                pid = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 1, 2));
+                break;
+        }
+
+        pos = headerPos + headerLength;
+        if (pos >= data.Length)
+            return false;
+
+        int streamLength = data[pos++];
+        if (streamLength < 1 || pos + streamLength > data.Length)
+            return false;
+
+        var attrs = data.Slice(pos, streamLength);
+        pos += streamLength;
+
+        var streamType = (TSStreamType)attrs[0];
+        switch (streamType)
+        {
+            case TSStreamType.MVC_VIDEO:
+            case TSStreamType.HEVC_VIDEO:
+            case TSStreamType.AVC_VIDEO:
+            case TSStreamType.MPEG1_VIDEO:
+            case TSStreamType.MPEG2_VIDEO:
+            case TSStreamType.VC1_VIDEO:
+            {
+                var videoFormat = attrs.Length > 1 ? (TSVideoFormat)(attrs[1] >> 4) : TSVideoFormat.Unknown;
+                var frameRate = attrs.Length > 1 ? (TSFrameRate)(attrs[1] & 0xF) : TSFrameRate.Unknown;
+                var aspectRatio = attrs.Length > 2 ? (TSAspectRatio)(attrs[2] >> 4) : TSAspectRatio.Unknown;
+
+                stream = new TSVideoStream
+                {
+                    PID = pid,
+                    StreamType = streamType,
+                    VideoFormat = videoFormat,
+                    FrameRate = frameRate,
+                    AspectRatio = aspectRatio
+                };
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TrySkipStereoStreamGroup(ReadOnlySpan<byte> data, ref int pos, int entryCount)
+    {
+        for (var i = 0; i < entryCount; i++)
+        {
+            if (pos >= data.Length)
+                return false;
+
+            int entryLen = data[pos++];
+            if (entryLen <= 0 || pos + entryLen > data.Length)
+                return false;
+
+            pos += entryLen;
+        }
+
+        // Optional stream_attributes() block (e.g. length=5, coding_type=0x90/0x91/0x92) or 2 reserved bytes.
+        if (pos + 2 <= data.Length)
+        {
+            int nextLen = data[pos];
+            if (nextLen >= 4 &&
+                pos + 1 + nextLen <= data.Length &&
+                data[pos + 1] is (byte)TSStreamType.PRESENTATION_GRAPHICS
+                    or (byte)TSStreamType.INTERACTIVE_GRAPHICS
+                    or (byte)TSStreamType.SUBTITLE)
+            {
+                pos += 1 + nextLen;
+                if ((pos & 1) != 0 && pos < data.Length && data[pos] == 0)
+                    pos++;
+            }
+            else if (data[pos] == 0 && data[pos + 1] == 0)
+            {
+                pos += 2;
+            }
+        }
+
+        return true;
+    }
+
+    private static void ApplyOffsetSequenceToStream(TSStream stream, int offsetSequenceId, bool isStereoscopic)
+    {
+        switch (stream)
+        {
+            case TSGraphicsStream graphicsStream:
+                if (offsetSequenceId >= 0)
+                    graphicsStream.OffsetSequenceId = offsetSequenceId;
+                if (isStereoscopic)
+                    graphicsStream.IsStereoscopic = true;
+                break;
+
+            case TSTextStream textStream when offsetSequenceId >= 0:
+                textStream.OffsetSequenceId = offsetSequenceId;
+                break;
+        }
+    }
+
+    // BD-ROM Part 3 ExtensionData ID1 = 2, ID2 = 2: SubPath_entries_extension()
+    private void ParseSubPathEntriesExtension(
+        ReadOnlySpan<byte> entryData,
+        Dictionary<string, TSStreamFile> streamFiles,
+        Dictionary<string, TSStreamClipFile> streamClipFiles,
+        IReadOnlyList<TSStreamClip> chapterClips)
+    {
+        if (entryData.Length < 6)
+            return;
+
+        _ = BinaryPrimitives.ReadUInt32BigEndian(entryData[..4]); // length
+        int subPathCount = BinaryPrimitives.ReadUInt16BigEndian(entryData.Slice(4, 2));
+        var pos = 6;
+
+        for (var i = 0; i < subPathCount; i++)
+        {
+            if (pos + 10 > entryData.Length)
+                break;
+
+            var subPathLen = BinaryPrimitives.ReadUInt32BigEndian(entryData.Slice(pos, 4));
+            pos += 4;
+            if (subPathLen < 6 || (ulong)pos + subPathLen > (ulong)entryData.Length)
+                break;
+
+            var subPathSpan = entryData.Slice(pos, (int)subPathLen);
+            pos += (int)subPathLen;
+
+            var subPathType = subPathSpan[1];
+            var isRepeat = (subPathSpan[3] & 0x01) != 0;
+            int subPlayItemCount = subPathSpan[5];
+
+            if (subPathType is 8 or 9)
+                Has3DExtension = true;
+
+            var items = new List<TSSubPlayItemEntry>(subPlayItemCount);
+            var spiPos = 6;
+            for (var j = 0; j < subPlayItemCount; j++)
+            {
+                if (spiPos + 2 > subPathSpan.Length)
+                    break;
+
+                int spiLen = BinaryPrimitives.ReadUInt16BigEndian(subPathSpan.Slice(spiPos, 2));
+                spiPos += 2;
+                if (spiLen < 22 || spiPos + spiLen > subPathSpan.Length)
+                    break;
+
+                var spiSpan = subPathSpan.Slice(spiPos, spiLen);
+                spiPos += spiLen;
+
+                var clipId = Encoding.ASCII.GetString(spiSpan[..5]);
+                var codecId = Encoding.ASCII.GetString(spiSpan.Slice(5, 4));
+                var inTime = BinaryPrimitives.ReadUInt32BigEndian(spiSpan.Slice(14, 4));
+                var outTime = BinaryPrimitives.ReadUInt32BigEndian(spiSpan.Slice(18, 4));
+                var syncPlayItemId = spiLen >= 24
+                    ? BinaryPrimitives.ReadUInt16BigEndian(spiSpan.Slice(22, 2))
+                    : (ushort)0;
+                var hasSyncStartPts = spiLen >= 28;
+                var syncStartPts = hasSyncStartPts
+                    ? BinaryPrimitives.ReadUInt32BigEndian(spiSpan.Slice(24, 4))
+                    : 0U;
+
+                var clipName = $"{clipId}.M2TS";
+                var clipInfoName = $"{clipId}.CLPI";
+                var depTimeIn = TSStreamClip.Convert45KHzToSeconds(inTime);
+                var depTimeOut = TSStreamClip.Convert45KHzToSeconds(outTime);
+                var syncStartTime = TSStreamClip.Convert45KHzToSeconds(syncStartPts);
+                items.Add(new TSSubPlayItemEntry(
+                    ClipName: clipName,
+                    ClipInfoName: clipInfoName,
+                    CodecId: codecId,
+                    TimeIn: depTimeIn,
+                    TimeOut: depTimeOut,
+                    SyncPlayItemId: syncPlayItemId,
+                    SyncStartTime: syncStartTime));
+
+                TSStreamClipFile depClipFile = null;
+                if (subPathType is 8 or 9 &&
+                    streamClipFiles != null &&
+                    streamClipFiles.TryGetValue(clipInfoName.ToUpperInvariant(), out depClipFile) &&
+                    !_dependentSubPathClipFiles.Contains(depClipFile))
+                {
+                    _dependentSubPathClipFiles.Add(depClipFile);
+                }
+
+                if (subPathType == 8)
+                {
+                    var normalizedClipName = clipName.ToUpperInvariant();
+                    TSStreamFile depStreamFile = null;
+                    streamFiles?.TryGetValue(normalizedClipName, out depStreamFile);
+
+                    if (depStreamFile != null || depClipFile != null)
+                    {
+                        var depClip = new TSStreamClip(depStreamFile, depClipFile)
+                        {
+                            Name = normalizedClipName,
+                            TimeIn = depTimeIn,
+                            TimeOut = depTimeOut,
+                            Length = depTimeOut - depTimeIn,
+                            IsDependentViewClip = true
+                        };
+
+                        TSStreamClip pairedMainClip = null;
+                        if (chapterClips != null)
+                        {
+                            if (syncPlayItemId < chapterClips.Count)
+                                pairedMainClip = chapterClips[syncPlayItemId];
+                            else if (j < chapterClips.Count)
+                                pairedMainClip = chapterClips[j];
+                        }
+
+                        if (pairedMainClip != null)
+                        {
+                            depClip.PairedMainClip = pairedMainClip;
+                            var syncOffset = hasSyncStartPts &&
+                                             syncStartPts > 0 &&
+                                             syncStartTime >= pairedMainClip.TimeIn &&
+                                             syncStartTime <= pairedMainClip.TimeOut
+                                ? syncStartTime - pairedMainClip.TimeIn
+                                : 0.0;
+                            depClip.RelativeTimeIn = pairedMainClip.RelativeTimeIn + syncOffset;
+                            depClip.RelativeTimeOut = depClip.RelativeTimeIn + depClip.Length;
+                            depClip.RelativeLength = pairedMainClip.RelativeLength;
+                            pairedMainClip.DependentStreamClip ??= depClip;
+                        }
+
+                        DependentStreamClips.Add(depClip);
+                    }
+                }
+            }
+
+            SubPathExtensions.Add(new TSSubPathExtensionEntry(
+                SubPathType: subPathType,
+                IsRepeatSubPath: isRepeat,
+                SubPlayItems: items));
+        }
+    }
+
+    public static bool IsDependentClipActive(TSStreamClip dependentClip) =>
+        BDInfoLibSettings.EnableSSIF &&
+        dependentClip is { IsDependentViewClip: true } &&
+        dependentClip.PairedMainClip?.StreamFile?.InterleavedFile == null;
+
+    public IEnumerable<TSStreamClip> GetActiveDependentStreamClips()
+    {
+        if (!BDInfoLibSettings.EnableSSIF)
+            yield break;
+
+        foreach (var depClip in DependentStreamClips)
+        {
+            if (IsDependentClipActive(depClip))
+                yield return depClip;
+        }
+    }
+
+    public List<TSStreamClip> GetFileDisplayStreamClips()
+    {
+        if (!BDInfoLibSettings.EnableSSIF || DependentStreamClips.Count == 0)
+            return StreamClips;
+
+        var result = new List<TSStreamClip>(StreamClips.Count + DependentStreamClips.Count);
+        HashSet<TSStreamClip> addedDependents = null;
+
+        foreach (var clip in StreamClips)
+        {
+            result.Add(clip);
+            if (clip?.DependentStreamClip != null && IsDependentClipActive(clip.DependentStreamClip))
+            {
+                addedDependents ??= new HashSet<TSStreamClip>(ReferenceEqualityComparer.Instance);
+                if (addedDependents.Add(clip.DependentStreamClip))
+                {
+                    result.Add(clip.DependentStreamClip);
+                }
+            }
+        }
+
+        foreach (var depClip in DependentStreamClips)
+        {
+            if (IsDependentClipActive(depClip))
+            {
+                addedDependents ??= new HashSet<TSStreamClip>(ReferenceEqualityComparer.Instance);
+                if (addedDependents.Add(depClip))
+                {
+                    result.Add(depClip);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public bool HasActiveDependentStreamFile(string streamFileName)
+    {
+        if (!BDInfoLibSettings.EnableSSIF || string.IsNullOrEmpty(streamFileName))
+            return false;
+
+        foreach (var depClip in DependentStreamClips)
+        {
+            if (IsDependentClipActive(depClip) &&
+                string.Equals(depClip.Name, streamFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal List<TSStreamClip> GetMatchingStreamClips(string streamFileName, int? angleIndex = null)
+    {
+        var result = new List<TSStreamClip>();
+        if (string.IsNullOrEmpty(streamFileName))
+            return result;
+
+        foreach (var clip in StreamClips)
+        {
+            if (clip == null || !string.Equals(clip.Name, streamFileName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (angleIndex.HasValue && clip.AngleIndex != angleIndex.Value)
+                continue;
+
+            result.Add(clip);
+        }
+
+        foreach (var depClip in GetActiveDependentStreamClips())
+        {
+            if (!string.Equals(depClip.Name, streamFileName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var effectiveAngle = depClip.PairedMainClip?.AngleIndex ?? 0;
+            if (angleIndex.HasValue && effectiveAngle != angleIndex.Value)
+                continue;
+
+            result.Add(depClip);
+        }
+
+        return result;
+    }
+
+    public static bool TryResolveClipDiagnostics(
+        TSStreamClip clip,
+        ushort pid,
+        out TSStreamClip diagnosticsClip,
+        out List<TSStreamDiagnostics> diagnostics)
+    {
+        diagnosticsClip = clip;
+        diagnostics = null;
+        if (clip == null)
+            return false;
+
+        if (clip.StreamFile?.StreamDiagnostics != null &&
+            clip.StreamFile.StreamDiagnostics.TryGetValue(pid, out diagnostics))
+        {
+            return true;
+        }
+
+        if (IsDependentClipActive(clip.DependentStreamClip) &&
+            clip.DependentStreamClip.StreamFile?.StreamDiagnostics != null &&
+            clip.DependentStreamClip.StreamFile.StreamDiagnostics.TryGetValue(pid, out diagnostics))
+        {
+            diagnosticsClip = clip.DependentStreamClip;
+            return true;
+        }
+
+        return false;
+    }
+
+    public IEnumerable<(TSStreamClip DiagnosticsClip, TSStreamDiagnostics Diagnostic, double PlaylistTime)>
+        EnumerateSelectedClipDiagnostics(ushort pid, int angleIndex)
+    {
+        foreach (var clip in StreamClips)
+        {
+            if (clip == null ||
+                clip.AngleIndex != angleIndex ||
+                !TryResolveClipDiagnostics(clip, pid, out var diagClip, out var diagList))
+            {
+                continue;
+            }
+
+            foreach (var diag in diagList)
+            {
+                if (diagClip.HasTimeRange && !diagClip.ContainsTimestamp(diag.Marker))
+                    continue;
+
+                yield return (diagClip, diag, diagClip.MapToPlaylistTime(diag.Marker));
+            }
+        }
+    }
+
+    private IEnumerable<TSStreamClip> EnumerateMvcCandidateClips()
+    {
+        foreach (var clip in StreamClips)
+        {
+            if (clip?.StreamFile == null)
+                continue;
+
+            if (clip.StreamFile.InterleavedFile != null && !BDInfoLibSettings.EnableSSIF)
+                continue;
+
+            yield return clip;
+        }
+
+        foreach (var depClip in GetActiveDependentStreamClips())
+        {
+            if (depClip.StreamFile != null)
+                yield return depClip;
+        }
+    }
+
     private void LoadStreamClips()
     {
         AngleClips.Clear();
@@ -643,7 +1371,8 @@ public class TSPlaylistFile
             if (referenceClip?.StreamFile == null && clip.StreamFile != null)
                 referenceClip = clip;
 
-            if (clip.StreamClipFile.Streams.Count > referenceClip?.StreamClipFile.Streams.Count && clip.RelativeLength > 0.01)
+            if ((clip.StreamClipFile?.Streams.Count ?? 0) > (referenceClip?.StreamClipFile?.Streams.Count ?? 0) &&
+                clip.RelativeLength > 0.01)
             {
                 referenceClip = clip;
             }
@@ -692,32 +1421,84 @@ public class TSPlaylistFile
             }
             else if (stream.IsGraphicsStream)
             {
-                GraphicsStreams.Add((TSGraphicsStream)stream);
+                var graphicsStream = (TSGraphicsStream)stream;
+                if (StreamOffsetSequenceIds.TryGetValue(graphicsStream.PID, out var offsetSeqId))
+                    graphicsStream.OffsetSequenceId = offsetSeqId;
+                if (StereoscopicGraphicsPids.Contains(graphicsStream.PID))
+                    graphicsStream.IsStereoscopic = true;
+                GraphicsStreams.Add(graphicsStream);
             }
             else if (stream.IsTextStream)
             {
-                TextStreams.Add((TSTextStream)stream);
+                var textStream = (TSTextStream)stream;
+                if (StreamOffsetSequenceIds.TryGetValue(textStream.PID, out var offsetSeqId))
+                    textStream.OffsetSequenceId = offsetSeqId;
+                TextStreams.Add(textStream);
+            }
+        }
+
+        // Discover and synchronize MVC dependent-view streams across all relevant playlist clips
+        // (including mixed 2D/3D playlists and separate dependent SubPath M2TS clips when SSIF is absent).
+        HashSet<TSStreamFile> syncedMvcFiles = null;
+        foreach (var mvcClip in EnumerateMvcCandidateClips())
+        {
+            syncedMvcFiles ??= new HashSet<TSStreamFile>(ReferenceEqualityComparer.Instance);
+            if (!syncedMvcFiles.Add(mvcClip.StreamFile))
+                continue;
+
+            foreach (var clipMvcStream in mvcClip.StreamFile.Streams.Values)
+            {
+                if (clipMvcStream.StreamType != TSStreamType.MVC_VIDEO)
+                    continue;
+
+                if (!Streams.TryGetValue(clipMvcStream.PID, out var existingStream))
+                {
+                    var containerMvcTemplate = ResolveDependentMvcContainerTemplate(mvcClip, clipMvcStream.PID);
+                    var mvcStream = (TSVideoStream)(containerMvcTemplate?.Clone() ?? clipMvcStream.Clone());
+                    mvcStream.ExtendedData = null;
+
+                    if (!IsCustom &&
+                        DependentPlaylistStreams.Count > 0 &&
+                        !DependentPlaylistStreams.ContainsKey(mvcStream.PID) &&
+                        !PlaylistStreams.ContainsKey(mvcStream.PID))
+                    {
+                        mvcStream.IsHidden = true;
+                        HasHiddenTracks = true;
+                    }
+
+                    if (MvcOffsetSequenceCount > 0)
+                        TSCodecMVC.ApplyContainerOffsetSequenceCount(mvcStream, MvcOffsetSequenceCount);
+
+                    Streams[mvcStream.PID] = mvcStream;
+                    VideoStreams.Add(mvcStream);
+                    existingStream = mvcStream;
+                }
+
+                if (existingStream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } targetMvcVideo &&
+                    clipMvcStream is TSVideoStream clipMvcVideo)
+                {
+                    if (clipMvcVideo.BitRate > targetMvcVideo.BitRate)
+                        targetMvcVideo.BitRate = clipMvcVideo.BitRate;
+                    targetMvcVideo.IsVBR = clipMvcVideo.IsVBR;
+
+                    if (MvcOffsetSequenceCount > 0)
+                        TSCodecMVC.ApplyContainerOffsetSequenceCount(targetMvcVideo, MvcOffsetSequenceCount);
+                    TSCodecMVC.SyncToPlaylistStream(
+                        clipMvcVideo,
+                        targetMvcVideo,
+                        GetMatchingStreamClips(mvcClip.Name, angleIndex: 0),
+                        mvcClip.Name);
+                }
             }
         }
 
         if (referenceClip.StreamFile != null)
         {
-            // TODO: Better way to add this in?
-            if (BDInfoLibSettings.EnableSSIF &&
-                referenceClip.StreamFile.InterleavedFile != null &&
-                referenceClip.StreamFile.Streams.ContainsKey(4114) && 
-                !Streams.ContainsKey(4114))
-            {
-                var stream = referenceClip.StreamFile.Streams[4114].Clone();
-                Streams[4114] = stream;
-                if (stream.IsVideoStream)
-                {
-                    VideoStreams.Add((TSVideoStream)stream);
-                }
-            }
-
             foreach (var clipStream in referenceClip.StreamFile.Streams.Values)
             {
+                if (clipStream.StreamType == TSStreamType.MVC_VIDEO)
+                    continue;
+
                 if (!Streams.ContainsKey(clipStream.PID)) continue;
 
                 var stream = Streams[clipStream.PID];
@@ -742,6 +1523,11 @@ public class TSPlaylistFile
                             break;
                         case TSStreamType.AVC_VIDEO:
                             TSCodecAVC.SyncToPlaylistStream(clipVideoStream, videoStream);
+                            break;
+                        case TSStreamType.MVC_VIDEO:
+                            if (MvcOffsetSequenceCount > 0)
+                                TSCodecMVC.ApplyContainerOffsetSequenceCount(videoStream, MvcOffsetSequenceCount);
+                            TSCodecMVC.SyncToPlaylistStream(clipVideoStream, videoStream);
                             break;
                         default:
                             videoStream.EncodingProfile = clipVideoStream.EncodingProfile;
@@ -865,6 +1651,24 @@ public class TSPlaylistFile
             {
                 var angleStream = stream.Clone();
                 angleStream.AngleIndex = i + 1;
+                if (angleStream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } angleMvcVideo &&
+                    syncedMvcFiles != null)
+                {
+                    if (angleMvcVideo.ExtendedData is TSCodecMVC.ExtendedDataSet angleMvcCtx)
+                        angleMvcCtx.ResetOffsetMetadataStats();
+                    foreach (var mvcFile in syncedMvcFiles)
+                    {
+                        if (mvcFile.Streams.TryGetValue(angleMvcVideo.PID, out var fileStream) &&
+                            fileStream is TSVideoStream clipMvcVideo)
+                        {
+                            TSCodecMVC.SyncToPlaylistStream(
+                                clipMvcVideo,
+                                angleMvcVideo,
+                                GetMatchingStreamClips(mvcFile.Name, angleIndex: i + 1),
+                                mvcFile.Name);
+                        }
+                    }
+                }
                 AngleStreams[i][angleStream.PID] = angleStream;
                 SortedStreams.Add(angleStream);
             }
@@ -898,15 +1702,70 @@ public class TSPlaylistFile
         }
     }
 
-    public void ClearBitrates()
+    private TSVideoStream ResolveDependentMvcContainerTemplate(TSStreamClip clip, ushort mvcPid)
     {
-        foreach (var clip in StreamClips)
+        if (DependentPlaylistStreams.TryGetValue(mvcPid, out var plDep) &&
+            plDep is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } plDepVideo)
+        {
+            return plDepVideo;
+        }
+
+        if (PlaylistStreams.TryGetValue(mvcPid, out var plMain) &&
+            plMain is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } plMainVideo)
+        {
+            return plMainVideo;
+        }
+
+        if (clip?.StreamClipFile?.DependentStreams != null &&
+            clip.StreamClipFile.DependentStreams.TryGetValue(mvcPid, out var clpiDep) &&
+            clpiDep is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } clpiDepVideo)
+        {
+            return clpiDepVideo;
+        }
+
+        if (clip is { IsDependentViewClip: true, StreamClipFile.Streams: { } depClipStreams } &&
+            depClipStreams.TryGetValue(mvcPid, out var depClipMain) &&
+            depClipMain is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } depClipVideo)
+        {
+            return depClipVideo;
+        }
+
+        if (clip?.PairedMainClip?.StreamClipFile?.DependentStreams != null &&
+            clip.PairedMainClip.StreamClipFile.DependentStreams.TryGetValue(mvcPid, out var pairedDep) &&
+            pairedDep is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } pairedDepVideo)
+        {
+            return pairedDepVideo;
+        }
+
+        foreach (var depClipFile in _dependentSubPathClipFiles)
+        {
+            if (depClipFile.Streams.TryGetValue(mvcPid, out var subPathStream) &&
+                subPathStream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } subPathVideo)
+            {
+                return subPathVideo;
+            }
+
+            if (depClipFile.DependentStreams.TryGetValue(mvcPid, out var subPathDep) &&
+                subPathDep is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO } subPathDepVideo)
+            {
+                return subPathDepVideo;
+            }
+        }
+
+        return null;
+    }
+
+    public void ClearBitrates() => ClearBitrates(includeStreamFiles: true);
+
+    public void ClearBitrates(bool includeStreamFiles)
+    {
+        foreach (var clip in StreamClips.Concat(DependentStreamClips))
         {
             clip.PayloadBytes = 0;
             clip.PacketCount = 0;
             clip.PacketSeconds = 0;
 
-            if (clip.StreamFile == null) continue;
+            if (!includeStreamFiles || clip.StreamFile == null) continue;
 
             foreach (var stream in clip.StreamFile.Streams.Values)
             {
@@ -923,6 +1782,52 @@ public class TSPlaylistFile
             stream.PayloadBytes = 0;
             stream.PacketCount = 0;
             stream.PacketSeconds = 0;
+        }
+
+        foreach (var stream in Streams.Values)
+        {
+            stream.PayloadBytes = 0;
+            stream.PacketCount = 0;
+            stream.PacketSeconds = 0;
+        }
+
+        foreach (var angleDict in AngleStreams)
+        {
+            foreach (var angleStream in angleDict.Values)
+            {
+                angleStream.PayloadBytes = 0;
+                angleStream.PacketCount = 0;
+                angleStream.PacketSeconds = 0;
+            }
+        }
+    }
+
+    public void ResetFullScanMetadata()
+    {
+        foreach (var stream in SortedStreams)
+        {
+            ResetMvcStreamOffsetStats(stream);
+        }
+
+        foreach (var stream in Streams.Values)
+        {
+            ResetMvcStreamOffsetStats(stream);
+        }
+
+        foreach (var angleDict in AngleStreams)
+        {
+            foreach (var angleStream in angleDict.Values)
+            {
+                ResetMvcStreamOffsetStats(angleStream);
+            }
+        }
+    }
+
+    private static void ResetMvcStreamOffsetStats(TSStream stream)
+    {
+        if (stream is TSVideoStream { StreamType: TSStreamType.MVC_VIDEO, ExtendedData: TSCodecMVC.ExtendedDataSet mvcCtx })
+        {
+            mvcCtx.ResetOffsetMetadataStats();
         }
     }
 
@@ -967,6 +1872,13 @@ public class TSPlaylistFile
         if (y.Height > x.Height)
         {
             return 1;
+        }
+
+        var xIsDependentMvc = x.StreamType == TSStreamType.MVC_VIDEO;
+        var yIsDependentMvc = y.StreamType == TSStreamType.MVC_VIDEO;
+        if (xIsDependentMvc != yIsDependentMvc)
+        {
+            return xIsDependentMvc ? 1 : -1;
         }
 
         if (x.PID > y.PID)

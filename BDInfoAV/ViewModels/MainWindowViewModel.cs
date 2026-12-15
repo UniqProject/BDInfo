@@ -81,6 +81,7 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
     private BackgroundWorker _initBDROMWorker;
     private bool _abortScan;
     private TSStreamFile _streamFile;
+    private HashSet<TSPlaylistFile> _activeScanPlaylists;
     private int _customPlaylistCount = 0;
     private ScanBDROMResult _scanResult = new();
 
@@ -439,6 +440,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
     {
         IsPopupVisible = true;
         _scanResult = new ScanBDROMResult();
+        _activeScanPlaylists = null;
+        _streamFile = null;
 
         PlaylistFiles.Clear();
         StreamFiles.Clear();
@@ -479,6 +482,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
     private void LoadSourceSynchronously(string path)
     {
         _scanResult = new ScanBDROMResult();
+        _activeScanPlaylists = null;
+        _streamFile = null;
         PlaylistFiles.Clear();
         StreamFiles.Clear();
         Streams.Clear();
@@ -494,6 +499,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
     {
         try
         {
+            _activeScanPlaylists = null;
+            _streamFile = null;
             _bdRom?.Dispose();
             _bdRom = new BDROM((string)e.Argument);
             _bdRom.PlaylistFileScanError += BdRomPlaylistFileScanError;
@@ -699,9 +706,7 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
                     PlayListName = playlist.Name,
                     Length = new TimeSpan((long)(playlist.TotalLength * 10000000)),
                     Chapters = playlist.Chapters is { Count: > 1 } ? playlist.Chapters.Count : 0,
-                    EstimatedSize = BDInfoLibSettings.EnableSSIF && playlist.InterleavedFileSize > 0
-                        ? playlist.InterleavedFileSize
-                        : playlist.FileSize,
+                    EstimatedSize = playlist.EstimatedSize,
                     TotalSize = playlist.TotalAngleSize
                 };
 
@@ -736,9 +741,12 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         if (playlistFile == null) { return; }
 
         var clipCount = 0;
-        foreach (var clip in playlistFile.StreamClips)
+        foreach (var clip in playlistFile.GetFileDisplayStreamClips())
         {
-            if (clip.AngleIndex == 0)
+            var effectiveAngle = clip.IsDependentViewClip
+                ? clip.PairedMainClip?.AngleIndex ?? 0
+                : clip.AngleIndex;
+            if (effectiveAngle == 0 && (!clip.IsDependentViewClip || clipCount == 0))
             {
                 ++clipCount;
             }
@@ -747,12 +755,10 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
             {
                 Index = clipCount,
                 ClipName = clip.Name,
-                Angle = clip.AngleIndex,
+                Angle = effectiveAngle,
                 Length = new TimeSpan((long)(clip.Length * 10000000)),
                 TotalSize = clip.PacketSize,
-                EstimatedSize = BDInfoLibSettings.EnableSSIF && clip.InterleavedFileSize > 0
-                    ? clip.InterleavedFileSize
-                    : clip.FileSize
+                EstimatedSize = clip.GetEstimatedSize(BDInfoLibSettings.EnableSSIF)
             };
             StreamFiles.Add(streamClip);
         }
@@ -801,7 +807,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
 
         ScanProgress = 0;
 
-        var streamFiles = CollectStreamFilesForScan();
+        var scanPlan = CollectFullScanPlan();
+        _activeScanPlaylists = scanPlan.TargetPlaylistSet;
 
         _abortScan = false;
         _scanBDROMWorker = new BackgroundWorker();
@@ -810,7 +817,7 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         _scanBDROMWorker.DoWork += ScanBDROMWork;
         _scanBDROMWorker.ProgressChanged += ScanBDROMProgress;
         _scanBDROMWorker.RunWorkerCompleted += ScanBDROMCompleted;
-        _scanBDROMWorker.RunWorkerAsync(streamFiles);
+        _scanBDROMWorker.RunWorkerAsync(scanPlan);
     }
 
     internal void RunFullScan()
@@ -821,10 +828,18 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         }
 
         _abortScan = false;
-        var streamFiles = CollectStreamFilesForScan();
-        ExecuteFullScanCore(streamFiles, useProgressTimer: false);
-        UpdateSubtitleChapterCount();
-        UpdatePlaylistBitrates();
+        var scanPlan = CollectFullScanPlan();
+        _activeScanPlaylists = scanPlan.TargetPlaylistSet;
+        try
+        {
+            ExecuteFullScanCore(scanPlan, useProgressTimer: false);
+            UpdateSubtitleChapterCount(scanPlan.TargetPlaylists);
+            UpdatePlaylistBitrates(scanPlan.TargetPlaylistSet);
+        }
+        finally
+        {
+            _activeScanPlaylists = null;
+        }
 
         if (_scanResult.ScanException != null)
         {
@@ -842,55 +857,122 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private List<TSStreamFile> CollectStreamFilesForScan()
+    private sealed record FullScanPlan(
+        List<TSStreamFile> StreamFiles,
+        List<TSPlaylistFile> TargetPlaylists,
+        HashSet<TSPlaylistFile> TargetPlaylistSet);
+
+    private FullScanPlan CollectFullScanPlan()
     {
         var streamFiles = new List<TSStreamFile>();
-        if (!PlaylistFiles.Any(item => item.IsChecked))
+        var targetPlaylists = new List<TSPlaylistFile>();
+        var targetPlaylistSet = new HashSet<TSPlaylistFile>(ReferenceEqualityComparer.Instance);
+        if (_bdRom == null)
+        {
+            return new FullScanPlan(streamFiles, targetPlaylists, targetPlaylistSet);
+        }
+
+        var checkedItems = PlaylistFiles.Where(item => item.IsChecked).ToList();
+        if (checkedItems.Count == 0)
         {
             streamFiles.AddRange(_bdRom.StreamFiles.Values.Where(streamFile => streamFile != null));
+            foreach (var playList in _bdRom.PlaylistFiles.Values)
+            {
+                if (playList != null && targetPlaylistSet.Add(playList))
+                {
+                    targetPlaylists.Add(playList);
+                }
+            }
         }
         else
         {
-            foreach (var playListFile in PlaylistFiles.Where(item => item.IsChecked))
+            var seenFiles = new HashSet<TSStreamFile>(ReferenceEqualityComparer.Instance);
+            foreach (var playListFile in checkedItems)
             {
                 var playListName = playListFile.PlayListName;
-                if (playListName == null || !_bdRom.PlaylistFiles.ContainsKey(playListName)) continue;
-
-                var playList = _bdRom.PlaylistFiles[playListName];
-                foreach (var clip in playList.StreamClips.Where(clip => clip is { StreamFile: { } }
-                                                                        && !streamFiles.Contains(clip.StreamFile)))
+                if (playListName == null ||
+                    !_bdRom.PlaylistFiles.TryGetValue(playListName, out var playList) ||
+                    playList == null)
                 {
-                    streamFiles.Add(clip.StreamFile);
+                    continue;
+                }
+
+                if (targetPlaylistSet.Add(playList))
+                {
+                    targetPlaylists.Add(playList);
+                }
+
+                foreach (var clip in playList.StreamClips.Concat(playList.GetActiveDependentStreamClips()))
+                {
+                    if (clip?.StreamFile != null && seenFiles.Add(clip.StreamFile))
+                    {
+                        streamFiles.Add(clip.StreamFile);
+                    }
                 }
             }
         }
 
-        return streamFiles;
+        return new FullScanPlan(streamFiles, targetPlaylists, targetPlaylistSet);
     }
 
     private void ScanBDROMWork(object sender, DoWorkEventArgs e)
     {
-        ExecuteFullScanCore((List<TSStreamFile>)e.Argument, useProgressTimer: true);
+        ExecuteFullScanCore((FullScanPlan)e.Argument, useProgressTimer: true);
     }
 
-    private void ExecuteFullScanCore(List<TSStreamFile> streamFiles, bool useProgressTimer)
+    private void ExecuteFullScanCore(FullScanPlan scanPlan, bool useProgressTimer)
     {
         _scanResult = new ScanBDROMResult { ScanException = new Exception("Scan is still running.") };
         Timer timer = null;
 
         try
         {
+            var streamFiles = scanPlan.StreamFiles;
+            var targetPlaylists = scanPlan.TargetPlaylists;
+            var targetPlaylistSet = scanPlan.TargetPlaylistSet;
             var scanState = new ScanBDROMState();
-            if (_bdRom is { PlaylistFiles.Values: { } })
+
+            var sharedWithPreservedPlaylists = new HashSet<TSStreamFile>(ReferenceEqualityComparer.Instance);
+            if (_bdRom?.PlaylistFiles?.Values != null)
             {
                 foreach (var playlist in _bdRom.PlaylistFiles.Values)
                 {
-                    playlist.ClearBitrates();
+                    if (playlist == null || targetPlaylistSet.Contains(playlist))
+                        continue;
+
+                    foreach (var clip in playlist.StreamClips.Concat(playlist.GetActiveDependentStreamClips()))
+                    {
+                        if (clip?.StreamFile != null)
+                        {
+                            sharedWithPreservedPlaylists.Add(clip.StreamFile);
+                        }
+                    }
                 }
             }
 
-            foreach (var streamFile in streamFiles!)
+            foreach (var playlist in targetPlaylists)
             {
+                playlist.ClearBitrates(includeStreamFiles: false);
+                playlist.ResetFullScanMetadata();
+            }
+
+            foreach (var streamFile in streamFiles)
+            {
+                if (streamFile == null)
+                    continue;
+
+                if (!sharedWithPreservedPlaylists.Contains(streamFile))
+                {
+                    foreach (var stream in streamFile.Streams.Values)
+                    {
+                        stream.PayloadBytes = 0;
+                        stream.PacketCount = 0;
+                        stream.PacketSeconds = 0;
+                    }
+
+                    streamFile.StreamDiagnostics.Clear();
+                }
+
                 var streamFileName = streamFile.Name;
                 if (streamFileName == null) continue;
 
@@ -909,12 +991,11 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
                     scanState.PlaylistMap[streamFileName] = new List<TSPlaylistFile>();
                 }
 
-                if (_bdRom is not { PlaylistFiles.Values: { } }) continue;
-
-                foreach (var playlist in _bdRom.PlaylistFiles.Values)
+                foreach (var playlist in targetPlaylists)
                 {
-                    foreach (var clip in playlist.StreamClips.Where(clip => clip.Name == streamFileName)
-                                 .Where(_ => !scanState.PlaylistMap[streamFileName].Contains(playlist)))
+                    if ((playlist.StreamClips.Any(clip => clip.Name == streamFileName) ||
+                         playlist.HasActiveDependentStreamFile(streamFileName)) &&
+                        !scanState.PlaylistMap[streamFileName].Contains(playlist))
                     {
                         scanState.PlaylistMap[streamFileName].Add(playlist);
                     }
@@ -1025,8 +1106,8 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
                     : new TimeSpan(0);
             }
 
-            UpdateSubtitleChapterCount();
-            UpdatePlaylistBitrates();
+            UpdateSubtitleChapterCount(_activeScanPlaylists);
+            UpdatePlaylistBitrates(_activeScanPlaylists);
         }
         catch (Exception)
         {
@@ -1038,8 +1119,11 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
     {
         IsScanRunning = false;
 
-        UpdateSubtitleChapterCount();
-        UpdatePlaylistBitrates();
+        var completedPlaylists = _activeScanPlaylists;
+        _activeScanPlaylists = null;
+
+        UpdateSubtitleChapterCount(completedPlaylists);
+        UpdatePlaylistBitrates(completedPlaylists);
 
         ScanProgress = 100;
         ProcessedFile = "Scan complete";
@@ -1082,16 +1166,13 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
 
     }
 
-    private void UpdateSubtitleChapterCount()
+    private void UpdateSubtitleChapterCount(IReadOnlyCollection<TSPlaylistFile> targetPlaylists)
     {
-        if (_bdRom == null) return;
+        if (_bdRom == null || targetPlaylists == null) return;
 
-        foreach (var item in PlaylistFiles)
+        foreach (var playlist in targetPlaylists)
         {
-            var playlistName = item.PlayListName;
-            if (playlistName == null || !_bdRom.PlaylistFiles.ContainsKey(playlistName)) continue;
-
-            var playlist = _bdRom.PlaylistFiles[playlistName];
+            if (playlist == null) continue;
 
             foreach (var stream in playlist.Streams.Values.Where(stream => stream is { IsGraphicsStream: true }))
             {
@@ -1122,16 +1203,20 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private void UpdatePlaylistBitrates()
+    private void UpdatePlaylistBitrates(IReadOnlySet<TSPlaylistFile> targetPlaylists)
     {
         if (_bdRom == null) return;
 
         foreach (var item in PlaylistFiles)
         {
             var playlistName = item.PlayListName;
-            if (playlistName == null || !_bdRom.PlaylistFiles.ContainsKey(playlistName)) continue;
+            if (playlistName == null ||
+                !_bdRom.PlaylistFiles.TryGetValue(playlistName, out var playlist) ||
+                (targetPlaylists != null && !targetPlaylists.Contains(playlist)))
+            {
+                continue;
+            }
 
-            var playlist = _bdRom.PlaylistFiles[playlistName];
             item.TotalSize = playlist.TotalAngleSize;
         }
 
@@ -1141,23 +1226,22 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
         }
 
         var selectedPlaylistName = SelectedPlaylist.PlayListName;
-        TSPlaylistFile selectedPlaylistFile = null;
-        if (selectedPlaylistName != null && _bdRom.PlaylistFiles.ContainsKey(selectedPlaylistName))
-        {
-            selectedPlaylistFile = _bdRom.PlaylistFiles[selectedPlaylistName];
-        }
-        if (selectedPlaylistFile == null)
+        if (selectedPlaylistName == null ||
+            !_bdRom.PlaylistFiles.TryGetValue(selectedPlaylistName, out var selectedPlaylistFile) ||
+            selectedPlaylistFile == null ||
+            (targetPlaylists != null && !targetPlaylists.Contains(selectedPlaylistFile)))
         {
             return;
         }
 
+        var displayClips = selectedPlaylistFile.GetFileDisplayStreamClips();
         for (var i = 0; i < StreamFiles.Count; i++)
         {
             var file = StreamFiles[i];
 
-            if (selectedPlaylistFile.StreamClips.Count <= i ||
-                selectedPlaylistFile.StreamClips[i]?.Name != file.ClipName) continue;
-            file.TotalSize = selectedPlaylistFile.StreamClips[i].PacketSize;
+            if (displayClips.Count <= i ||
+                displayClips[i]?.Name != file.ClipName) continue;
+            file.TotalSize = displayClips[i].PacketSize;
         }
 
         for (var i = 0; i < Streams.Count; i++)
@@ -1216,6 +1300,10 @@ public class MainWindowViewModel : ViewModelBase, IDisposable
 
     public void Dispose()
     {
+        _activeScanPlaylists = null;
+        _streamFile = null;
+        _scanBDROMWorker = null;
+        _initBDROMWorker = null;
         _bdRom?.Dispose();
         _bdRom = null;
         GC.SuppressFinalize(this);

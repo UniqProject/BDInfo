@@ -130,7 +130,7 @@ internal sealed class M2tsBuilder
         {
             TSStream stream = streamType switch
             {
-                TSStreamType.AVC_VIDEO or TSStreamType.HEVC_VIDEO or TSStreamType.MPEG2_VIDEO or TSStreamType.VC1_VIDEO
+                TSStreamType.AVC_VIDEO or TSStreamType.MVC_VIDEO or TSStreamType.HEVC_VIDEO or TSStreamType.MPEG2_VIDEO or TSStreamType.VC1_VIDEO
                     => new TSVideoStream { PID = pid, StreamType = streamType },
                 _ => new TSAudioStream { PID = pid, StreamType = streamType }
             };

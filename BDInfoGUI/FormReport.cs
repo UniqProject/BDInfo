@@ -361,7 +361,9 @@ public partial class FormReport : Form
                         totalHevcBitRate += videoStream.BitRate;
                     }
 
-                    if (primaryVideoStream == null && !TSCodecHEVC.IsDolbyVisionStream(videoStream))
+                    if (primaryVideoStream == null &&
+                        videoStream.StreamType != TSStreamType.MVC_VIDEO &&
+                        !TSCodecHEVC.IsDolbyVisionStream(videoStream))
                     {
                         primaryVideoStream = videoStream;
                     }
@@ -470,13 +472,16 @@ public partial class FormReport : Form
                       $"{"Name",-16}{"Time In",-16}{"Length",-16}{"Size",-16}{"Total Bitrate",-16}\r\n" +
                       $"{"---------------",-16}{"-------------",-16}{"-------------",-16}{"-------------",-16}{"-------------",-16}\r\n";
             
-            foreach (var clip in playlist.StreamClips)
+            foreach (var clip in playlist.GetFileDisplayStreamClips())
             {
                 var clipName = clip.DisplayName;
+                var effectiveAngleIndex = clip.IsDependentViewClip
+                    ? clip.PairedMainClip?.AngleIndex ?? 0
+                    : clip.AngleIndex;
 
-                if (clip.AngleIndex > 0)
+                if (effectiveAngleIndex > 0)
                 {
-                    clipName += $" ({clip.AngleIndex})";
+                    clipName += $" ({effectiveAngleIndex})";
                 }
 
                 var clipSize = $"{clip.PacketSize:N0}";

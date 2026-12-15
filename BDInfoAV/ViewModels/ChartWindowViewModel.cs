@@ -474,87 +474,42 @@ public class ChartWindowViewModel : ViewModelBase
         var pointAvg = 0D;
         var pointCount = 0;
 
-        foreach (var clip in playlist.StreamClips)
+        foreach (var (_, diag, pointPosition) in playlist
+                     .EnumerateSelectedClipDiagnostics(pid, angleIndex)
+                     .OrderBy(static item => item.PlaylistTime))
         {
-            if (clip.AngleIndex != angleIndex ||
-                clip.StreamFile?.StreamDiagnostics == null ||
-                !clip.StreamFile.StreamDiagnostics.ContainsKey(pid))
+            var seconds = diag.Interval;
+            var bits = diag.Bytes * 8.0;
+
+            windowSecondsSum += seconds;
+            windowSeconds.Enqueue(seconds);
+            windowBitsSum += bits;
+            windowBits.Enqueue(bits);
+
+            if (windowSecondsSum > windowSize)
             {
-                continue;
-            }
+                var bitrate = windowBitsSum / windowSecondsSum / 1000000;
 
-            var diagList = clip.StreamFile.StreamDiagnostics[pid];
+                if (bitrate < pointMin) pointMin = bitrate;
+                if (bitrate > pointMax) pointMax = bitrate;
+                pointCount++;
+                pointAvg += bitrate;
 
-            foreach (var diag in diagList)
-            {
-                var pointPosition = diag.Marker - clip.TimeIn + clip.RelativeTimeIn;
-
-                var seconds = diag.Interval;
-                var bits = diag.Bytes * 8.0;
-
-                windowSecondsSum += seconds;
-                windowSeconds.Enqueue(seconds);
-                windowBitsSum += bits;
-                windowBits.Enqueue(bits);
-
-                if (windowSecondsSum > windowSize)
+                for (var x = pointSeconds; x < (pointPosition - 1); x++)
                 {
-                    var bitrate = windowBitsSum / windowSecondsSum / 1000000;
-
-                    if (bitrate < pointMin) pointMin = bitrate;
-                    if (bitrate > pointMax) pointMax = bitrate;
-                    pointCount++;
-                    pointAvg += bitrate;
-
-                    for (var x = pointSeconds; x < (pointPosition - 1); x++)
+                    var pointX = x - 1;
+                    dataPoints.Add(new PlotMeasurement
                     {
-                        var pointX = x - 1;
-                        dataPoints.Add(new PlotMeasurement
-                        {
-                            Time = pointX,
-                            Minimum = 0D,
-                            Maximum = 0D,
-                            Value = 0D
-                        });
-                        pointSeconds += 1;
-                    }
-
-                    if (pointPosition >= pointSeconds)
-                    {
-                        var pointTimeSeconds = pointSeconds - 1;
-                        dataPoints.Add(new PlotMeasurement
-                        {
-                            Minimum = pointMin < double.MaxValue ? pointMin : 0D,
-                            Maximum = pointMax,
-                            Value = pointCount > 0 ? pointAvg / pointCount : 0D,
-                            Time = pointTimeSeconds
-                        });
-                        pointMin = double.MaxValue;
-                        pointMax = 0;
-                        pointAvg = 0;
-                        pointCount = 0;
-                        pointSeconds += 1;
-                    }
-
-                    windowBitsSum -= windowBits.Dequeue();
-                    windowSecondsSum -= windowSeconds.Dequeue();
+                        Time = pointX,
+                        Minimum = 0D,
+                        Maximum = 0D,
+                        Value = 0D
+                    });
+                    pointSeconds += 1;
                 }
 
                 if (pointPosition >= pointSeconds)
                 {
-                    for (var x = pointSeconds; x < (pointPosition - 1); x++)
-                    {
-                        var pointX = x - 1;
-                        dataPoints.Add(new PlotMeasurement
-                        {
-                            Time = pointX,
-                            Minimum = 0D,
-                            Maximum = 0D,
-                            Value = 0D
-                        });
-                        pointSeconds += 1;
-                    }
-
                     var pointTimeSeconds = pointSeconds - 1;
                     dataPoints.Add(new PlotMeasurement
                     {
@@ -569,10 +524,55 @@ public class ChartWindowViewModel : ViewModelBase
                     pointCount = 0;
                     pointSeconds += 1;
                 }
+
+                windowBitsSum -= windowBits.Dequeue();
+                windowSecondsSum -= windowSeconds.Dequeue();
+            }
+
+            if (pointPosition >= pointSeconds)
+            {
+                for (var x = pointSeconds; x < (pointPosition - 1); x++)
+                {
+                    var pointX = x - 1;
+                    dataPoints.Add(new PlotMeasurement
+                    {
+                        Time = pointX,
+                        Minimum = 0D,
+                        Maximum = 0D,
+                        Value = 0D
+                    });
+                    pointSeconds += 1;
+                }
+
+                var pointTimeSeconds = pointSeconds - 1;
+                dataPoints.Add(new PlotMeasurement
+                {
+                    Minimum = pointMin < double.MaxValue ? pointMin : 0D,
+                    Maximum = pointMax,
+                    Value = pointCount > 0 ? pointAvg / pointCount : 0D,
+                    Time = pointTimeSeconds
+                });
+                pointMin = double.MaxValue;
+                pointMax = 0;
+                pointAvg = 0;
+                pointCount = 0;
+                pointSeconds += 1;
             }
         }
 
-        for (var x = pointSeconds; x < playlist.TotalLength; x++)
+        if (pointCount > 0)
+        {
+            dataPoints.Add(new PlotMeasurement
+            {
+                Minimum = pointMin < double.MaxValue ? pointMin : 0D,
+                Maximum = pointMax,
+                Value = pointAvg / pointCount,
+                Time = pointSeconds - 1
+            });
+            pointSeconds += 1;
+        }
+
+        for (var x = pointSeconds; x <= playlist.TotalLength; x++)
         {
             dataPoints.Add(new PlotMeasurement
             {
@@ -658,79 +658,51 @@ public class ChartWindowViewModel : ViewModelBase
             PlotType = PlotType.XY
         };
 
-        List<PlotMeasurement> dataPoints = new();
-
-        var pointSeconds = 1D;
-        var pointMin = double.MaxValue;
-        var pointMax = 0D;
-        var pointAvg = 0D;
-        var pointCount = 0;
-
-        foreach (var clip in playlist.StreamClips)
+        var initialBucketCount = Math.Max(0, (int)Math.Floor(playlist.TotalLength));
+        var buckets = new List<FrameSizeBucket>(initialBucketCount);
+        for (var i = 0; i < initialBucketCount; i++)
         {
-            if (clip.AngleIndex != angleIndex ||
-                clip.StreamFile?.StreamDiagnostics == null ||
-                !clip.StreamFile.StreamDiagnostics.ContainsKey(pid))
-            {
-                continue;
-            }
-
-            var diagList = clip.StreamFile.StreamDiagnostics[pid];
-
-            foreach (var diag in diagList)
-            {
-                if (diag.Tag == null) continue;
-
-                var frameSize = diag.Bytes / 1024D;
-                var pointPosition = diag.Marker - clip.TimeIn + clip.RelativeTimeIn;
-
-                if (frameSize < pointMin) pointMin = frameSize;
-                if (frameSize > pointMax) pointMax = frameSize;
-
-                pointCount++;
-                pointAvg += frameSize;
-
-                if (pointPosition >= pointSeconds)
-                {
-                    for (var x = pointSeconds; x < (pointPosition - 1); x++)
-                    {
-                        var pointX = x - 1;
-                        dataPoints.Add(new PlotMeasurement
-                        {
-                            Time = pointX,
-                            Minimum = 0D,
-                            Maximum = 0D,
-                            Value = 0D
-                        });
-                        pointSeconds += 1;
-                    }
-
-                    var pointTimeSeconds = pointSeconds - 1;
-                    dataPoints.Add(new PlotMeasurement
-                    {
-                        Minimum = pointMin < double.MaxValue ? pointMin : 0D,
-                        Maximum = pointMax,
-                        Value = pointCount > 0 ? pointAvg / pointCount : 0D,
-                        Time = pointTimeSeconds
-                    });
-                    pointMin = double.MaxValue;
-                    pointMax = 0;
-                    pointAvg = 0;
-                    pointCount = 0;
-                    pointSeconds += 1;
-                }
-            }
+            buckets.Add(new FrameSizeBucket { Min = double.MaxValue });
         }
 
-        for (var x = pointSeconds; x < playlist.TotalLength; x++)
+        foreach (var (_, diag, pointPosition) in playlist.EnumerateSelectedClipDiagnostics(pid, angleIndex))
         {
-            dataPoints.Add(new PlotMeasurement
+            if (diag.Tag == null) continue;
+
+            var bucketIndex = pointPosition <= 0D ? 0 : (int)Math.Floor(pointPosition);
+            while (buckets.Count <= bucketIndex)
             {
-                Time = x - 1,
-                Minimum = 0D,
-                Maximum = 0D,
-                Value = 0D
-            });
+                buckets.Add(new FrameSizeBucket { Min = double.MaxValue });
+            }
+
+            var frameSize = diag.Bytes / 1024D;
+            var bucket = buckets[bucketIndex];
+            if (frameSize < bucket.Min) bucket.Min = frameSize;
+            if (frameSize > bucket.Max) bucket.Max = frameSize;
+            bucket.Sum += frameSize;
+            bucket.Count++;
+            buckets[bucketIndex] = bucket;
+        }
+
+        List<PlotMeasurement> dataPoints = new(buckets.Count);
+        for (var sec = 0; sec < buckets.Count; sec++)
+        {
+            var bucket = buckets[sec];
+            dataPoints.Add(bucket.Count > 0
+                ? new PlotMeasurement
+                {
+                    Time = sec,
+                    Minimum = bucket.Min,
+                    Maximum = bucket.Max,
+                    Value = bucket.Sum / bucket.Count
+                }
+                : new PlotMeasurement
+                {
+                    Time = sec,
+                    Minimum = 0D,
+                    Maximum = 0D,
+                    Value = 0D
+                });
         }
 
         PlotViewModel.Legends.Add(new OxyPlot.Legends.Legend
@@ -805,35 +777,23 @@ public class ChartWindowViewModel : ViewModelBase
         Dictionary<string, double> frameSizes = new();
         Dictionary<string, double> framePeaks = new();
 
-        foreach (var clip in playlist.StreamClips)
+        foreach (var (_, diag, _) in playlist.EnumerateSelectedClipDiagnostics(pid, angleIndex))
         {
-            if (clip.AngleIndex != angleIndex ||
-                clip.StreamFile?.StreamDiagnostics == null ||
-                !clip.StreamFile.StreamDiagnostics.ContainsKey(pid))
+            if (diag.Tag == null) continue;
+
+            var frameType = diag.Tag;
+            var frameSize = diag.Bytes / 1024D;
+
+            if (!framePeaks.ContainsKey(frameType) || frameSize > framePeaks[frameType])
             {
-                continue;
+                framePeaks[frameType] = frameSize;
             }
 
-            var diagList = clip.StreamFile.StreamDiagnostics[pid];
+            frameCount.TryAdd(frameType, 0);
+            frameCount[frameType]++;
 
-            foreach (var diag in diagList)
-            {
-                if (diag.Tag == null) continue;
-
-                var frameType = diag.Tag;
-                var frameSize = diag.Bytes / 1024D;
-
-                if (!framePeaks.ContainsKey(frameType) || frameSize > framePeaks[frameType])
-                {
-                    framePeaks[frameType] = frameSize;
-                }
-
-                frameCount.TryAdd(frameType, 0);
-                frameCount[frameType]++;
-
-                frameSizes.TryAdd(frameType, 0);
-                frameSizes[frameType] += frameSize;
-            }
+            frameSizes.TryAdd(frameType, 0);
+            frameSizes[frameType] += frameSize;
         }
 
         var items = new List<PlotBarItem>();
@@ -935,6 +895,14 @@ public class ChartWindowViewModel : ViewModelBase
 
             PlotViewModel.Series.Add(pieSeries);
         }
+    }
+
+    private struct FrameSizeBucket
+    {
+        public double Min;
+        public double Max;
+        public double Sum;
+        public int Count;
     }
 
     private static Window GetOwnerWindow()

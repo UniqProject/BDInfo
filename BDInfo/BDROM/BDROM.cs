@@ -250,6 +250,12 @@ public class BDROM : IDisposable
             try
             {
                 streamClipFile.Scan();
+                if (!Is3D &&
+                    (streamClipFile.DependentStreams.Count > 0 ||
+                     streamClipFile.Streams.Values.Any(s => s?.StreamType == TSStreamType.MVC_VIDEO)))
+                {
+                    Is3D = true;
+                }
             }
             catch (Exception ex)
             {
@@ -305,7 +311,8 @@ public class BDROM : IDisposable
             try
             {
                 var playlists = PlaylistFiles.Values.Where(playlist =>
-                        playlist.StreamClips.Any(streamClip => streamClip.Name == streamFile.Name))
+                        playlist.StreamClips.Any(streamClip => streamClip.Name == streamFile.Name) ||
+                        playlist.HasActiveDependentStreamFile(streamFile.Name))
                     .ToList();
                 streamFile.Scan(playlists, false);
             }
@@ -327,12 +334,10 @@ public class BDROM : IDisposable
         {
             playlistFile.Initialize();
 
-            if (Is50Hz) continue;
-
             var vidStreamCount = playlistFile.VideoStreams.Count;
             foreach (var videoStream in playlistFile.VideoStreams)
             {
-                if (videoStream.FrameRate is TSFrameRate.FRAMERATE_25 or TSFrameRate.FRAMERATE_50)
+                if (!Is50Hz && videoStream.FrameRate is TSFrameRate.FRAMERATE_25 or TSFrameRate.FRAMERATE_50)
                 {
                     Is50Hz = true;
                 }
@@ -354,6 +359,11 @@ public class BDROM : IDisposable
                         break;
                 }
 
+                foreach (var angleDict in playlistFile.AngleStreams)
+                {
+                    if (angleDict.TryGetValue(videoStream.PID, out var angleStream))
+                        angleStream.BaseView = videoStream.BaseView;
+                }
             }
         }
     }

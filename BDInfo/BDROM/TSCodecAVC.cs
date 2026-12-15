@@ -19,7 +19,6 @@
 
 #nullable enable
 
-using System.Buffers;
 using System.Globalization;
 using System.Numerics;
 using System.Text;
@@ -28,23 +27,23 @@ namespace BDInfoLib.BDROM;
 
 public static class TSCodecAVC
 {
-    private const int MaxSpsCount = 32;
-    private const int MaxPpsCount = 256;
+    internal const int MaxSpsCount = 32;
+    internal const int MaxPpsCount = 256;
     private const int MaxCpbCountMinus1 = 31;
     private const int MaxRefFramesInPocCycle = 255;
     private const int MaxSliceGroupsMinus1 = 7;
 
-    private const int FastScanChunkBytes = 4096;
-    private const int SliceHeaderMaxBytes = 64;
-    private const int MaxInitPesPackets = 64;
-    private const int MaxLeaderMetadataFrames = 300;
-    private const int MaxEncoderInfoLength = 2048;
+    internal const int FastScanChunkBytes = 4096;
+    internal const int SliceHeaderMaxBytes = 64;
+    internal const int MaxInitPesPackets = 64;
+    internal const int MaxLeaderMetadataFrames = 300;
+    internal const int MaxEncoderInfoLength = 2048;
 
     private const byte UnspecifiedColourValue = 2;
-    private const byte UnknownPicStruct = 0xFF;
+    internal const byte UnknownPicStruct = 0xFF;
 
     // x264 user_data_unregistered UUID: dc45e9bd-e6d9-48b7-962c-d820d923eeef
-    private static ReadOnlySpan<byte> X264SeiUuid =>
+    internal static ReadOnlySpan<byte> X264SeiUuid =>
     [
         0xDC, 0x45, 0xE9, 0xBD, 0xE6, 0xD9, 0x48, 0xB7,
         0x96, 0x2C, 0xD8, 0x20, 0xD9, 0x23, 0xEE, 0xEF
@@ -265,6 +264,32 @@ public static class TSCodecAVC
         internal bool HasConfirmedActiveSps =>
             (uint)ActiveSpsId < MaxSpsCount && SeqParameterSets[ActiveSpsId] is not null;
 
+        internal ExtendedDataSet Clone()
+        {
+            var copy = new ExtendedDataSet
+            {
+                _lastConfirmedFormat = _lastConfirmedFormat,
+                ActiveSpsId = ActiveSpsId,
+                ActivePpsId = ActivePpsId,
+                LastParsedPpsId = LastParsedPpsId,
+                LastBufferingPeriodSpsId = LastBufferingPeriodSpsId,
+                PicStruct = PicStruct,
+                FieldPicturesSeen = FieldPicturesSeen,
+                HasOpenGopRecoveryPoints = HasOpenGopRecoveryPoints,
+                HasPrefixNalUnits = HasPrefixNalUnits,
+                FramePackingArrangementType = FramePackingArrangementType,
+                IsX264 = IsX264,
+                EncoderInfo = EncoderInfo,
+                PesPacketsScanned = PesPacketsScanned,
+                FormatChangeCount = FormatChangeCount,
+                MetadataDirty = MetadataDirty
+            };
+
+            Array.Copy(SeqParameterSets, copy.SeqParameterSets, SeqParameterSets.Length);
+            Array.Copy(PicParameterSets, copy.PicParameterSets, PicParameterSets.Length);
+            return copy;
+        }
+
         internal void RecordConfirmedFormat(AppliedFormatSignature format)
         {
             if (_lastConfirmedFormat is { } previous)
@@ -327,68 +352,25 @@ public static class TSCodecAVC
         if (source.ExtendedData is not ExtendedDataSet srcCtx || srcCtx.GetActiveSps() is not { } srcActiveSps)
             return;
 
-        if (!string.IsNullOrEmpty(source.EncodingProfile) && target.EncodingProfile != source.EncodingProfile)
-            target.EncodingProfile = source.EncodingProfile;
+        TSH26XCommon.SyncBitstreamVideoFields(source, target);
 
-        if ((target.Width == 0 || target.WidthFromBitstream) && source.Width > 0)
+        if (target.ExtendedData is not ExtendedDataSet dstCtx || ReferenceEquals(srcCtx, dstCtx))
         {
-            target.Width = source.Width;
-            target.WidthFromBitstream = true;
+            dstCtx = new ExtendedDataSet();
+            target.ExtendedData = dstCtx;
         }
-
-        if ((target.Height == 0 || target.HeightFromBitstream) && source.Height > 0)
-        {
-            target.Height = source.Height;
-            target.HeightFromBitstream = true;
-        }
-
-        if (target.VideoFormat == TSVideoFormat.Unknown || target.IsInterlacedFromBitstream)
-        {
-            target.IsInterlaced = source.IsInterlaced;
-            target.IsInterlacedFromBitstream = true;
-        }
-
-        if (target.FrameRateEnumerator == 0 || target.FrameRateDenominator == 0 || target.FrameRateFromBitstream)
-        {
-            if (source is { FrameRateEnumerator: > 0, FrameRateDenominator: > 0 })
-            {
-                target.FrameRateEnumerator = source.FrameRateEnumerator;
-                target.FrameRateDenominator = source.FrameRateDenominator;
-                target.FrameRateFromBitstream = true;
-            }
-            else if (target.FrameRateFromBitstream)
-            {
-                target.FrameRateEnumerator = 0;
-                target.FrameRateDenominator = 0;
-                target.FrameRateFromBitstream = false;
-            }
-        }
-
-        if (target.AspectRatio == TSAspectRatio.Unknown || target.AspectRatioFromBitstream)
-        {
-            target.AspectRatio = source.AspectRatio;
-            target.AspectRatioFromBitstream = source.AspectRatio != TSAspectRatio.Unknown;
-        }
-
-        if (target.ExtendedData is not ExtendedDataSet dstCtx || dstCtx.GetActiveSps() is null)
-        {
-            target.ExtendedData = srcCtx;
-            return;
-        }
-
-        if (ReferenceEquals(srcCtx, dstCtx))
-            return;
 
         var changed = false;
-        if (srcCtx.HasConfirmedActiveSps &&
-            (!dstCtx.HasConfirmedActiveSps || dstCtx.GetActiveSps() != srcActiveSps))
+        var existingDstSps = dstCtx.GetActiveSps();
+        if (existingDstSps is null ||
+            (srcCtx.HasConfirmedActiveSps &&
+             (!dstCtx.HasConfirmedActiveSps || existingDstSps != srcActiveSps)))
         {
             dstCtx.SeqParameterSets[srcActiveSps.SpsId] = srcActiveSps;
-            dstCtx.ActiveSpsId = srcActiveSps.SpsId;
+            if (srcCtx.HasConfirmedActiveSps)
+                dstCtx.ActiveSpsId = srcActiveSps.SpsId;
             changed = true;
         }
-
-        dstCtx.AbsorbFormatHistory(srcCtx);
 
         if (dstCtx.PicStruct == UnknownPicStruct && srcCtx.PicStruct != UnknownPicStruct)
         {
@@ -432,6 +414,8 @@ public static class TSCodecAVC
         {
             ApplyStreamMetadata(target, dstCtx, dstSps);
         }
+
+        dstCtx.AbsorbFormatHistory(srcCtx);
     }
 
     public static void Scan(TSVideoStream? stream, TSStreamBuffer? buffer, ref string? tag) =>
@@ -453,35 +437,23 @@ public static class TSCodecAVC
             stream.ExtendedData = context;
         }
 
-        var availableLong = buffer.Length - buffer.Position;
-        if (availableLong is < 4 or > int.MaxValue)
+        var payloadSpan = buffer.UnreadSpan;
+        if (payloadSpan.Length < 4)
         {
             FinalizeScanState(stream, context, isEndOfStream);
             return;
         }
 
-        var totalBytes = (int)availableLong;
         context.PesPacketsScanned++;
 
         if (stream.IsInitialized && !isFullScan)
         {
-            ScanSliceTagFast(stream, buffer, totalBytes, context, ref tag);
+            ScanSliceTagFast(stream, buffer, payloadSpan, context, ref tag);
             return;
         }
 
-        var rented = ArrayPool<byte>.Shared.Rent(totalBytes);
-        try
-        {
-            var bytesRead = buffer.Read(rented.AsSpan(0, totalBytes));
-            if (bytesRead >= 4)
-            {
-                ScanNalStream(context, rented.AsSpan(0, bytesRead), ref tag);
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
+        ScanNalStream(context, payloadSpan, ref tag);
+        buffer.Seek(payloadSpan.Length, SeekOrigin.Current);
 
         FinalizeScanState(stream, context, isEndOfStream);
     }
@@ -490,55 +462,48 @@ public static class TSCodecAVC
         context.PicStruct == UnknownPicStruct ||
         string.IsNullOrEmpty(context.EncoderInfo);
 
+    private struct FastScanState
+    {
+        public int ResumeOffset;
+        public int AudCount;
+        public string? AudFallbackTag;
+        public string? NonFirstMbSliceFallbackTag;
+    }
+
     private static void ScanSliceTagFast(
         TSVideoStream stream,
         TSStreamBuffer buffer,
-        int totalBytes,
+        ReadOnlySpan<byte> payloadSpan,
         ExtendedDataSet context,
         ref string? tag)
     {
         var inspectLeaderMetadata = context.PesPacketsScanned <= MaxLeaderMetadataFrames &&
                                     NeedsLeaderMetadataCheck(context);
 
-        var prefixLength = Math.Min(totalBytes, FastScanChunkBytes);
-        var prefixRented = ArrayPool<byte>.Shared.Rent(prefixLength);
-        try
-        {
-            var prefixRead = buffer.Read(prefixRented.AsSpan(0, prefixLength));
-            if (prefixRead < 4)
-                return;
+        var fastState = default(FastScanState);
+        var prefixLength = Math.Min(payloadSpan.Length, FastScanChunkBytes);
+        var needMoreData = ScanFastPrefixForSlice(
+            context,
+            payloadSpan[..prefixLength],
+            isCompleteBuffer: prefixLength >= payloadSpan.Length,
+            inspectLeaderMetadata,
+            ref fastState,
+            ref tag);
 
-            var needMoreData = ScanFastPrefixForSlice(
+        if (needMoreData && prefixLength < payloadSpan.Length)
+        {
+            buffer.Seek(payloadSpan.Length, SeekOrigin.Current);
+            ScanFastPrefixForSlice(
                 context,
-                prefixRented.AsSpan(0, prefixRead),
-                isCompleteBuffer: prefixRead >= totalBytes,
+                payloadSpan,
+                isCompleteBuffer: true,
                 inspectLeaderMetadata,
+                ref fastState,
                 ref tag);
-
-            if (needMoreData && prefixRead < totalBytes)
-            {
-                var remaining = totalBytes - prefixRead;
-                var fullRented = ArrayPool<byte>.Shared.Rent(totalBytes);
-                try
-                {
-                    prefixRented.AsSpan(0, prefixRead).CopyTo(fullRented);
-                    var tailRead = buffer.Read(fullRented.AsSpan(prefixRead, remaining));
-                    ScanFastPrefixForSlice(
-                        context,
-                        fullRented.AsSpan(0, prefixRead + tailRead),
-                        isCompleteBuffer: true,
-                        inspectLeaderMetadata,
-                        ref tag);
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(fullRented);
-                }
-            }
         }
-        finally
+        else
         {
-            ArrayPool<byte>.Shared.Return(prefixRented);
+            buffer.Seek(prefixLength, SeekOrigin.Current);
         }
 
         if (context.MetadataDirty)
@@ -552,17 +517,18 @@ public static class TSCodecAVC
         ReadOnlySpan<byte> data,
         bool isCompleteBuffer,
         bool inspectLeaderMetadata,
+        ref FastScanState state,
         ref string? tag)
     {
-        string? audFallbackTag = null;
-        string? nonFirstMbSliceFallbackTag = null;
-        var audCount = 0;
-
-        var searchOffset = 0;
+        var searchOffset = state.ResumeOffset;
         while (TSH26XCommon.TryReadNextAnnexBNal(data, ref searchOffset, minNalBytes: 1, out var nalSpan, out var hasNextStartCode))
         {
             if (nalSpan.IsEmpty || (nalSpan[0] & 0x80) != 0)
+            {
+                if (hasNextStartCode)
+                    state.ResumeOffset = searchOffset;
                 continue;
+            }
 
             var nalType = (AvcNalUnitType)(nalSpan[0] & 0x1F);
 
@@ -573,6 +539,8 @@ public static class TSCodecAVC
                     return true;
 
                 ProcessNonVclNalUnit(context, nalType, nalSpan[1..]);
+                if (hasNextStartCode)
+                    state.ResumeOffset = searchOffset;
                 continue;
             }
 
@@ -582,30 +550,46 @@ public static class TSCodecAVC
                     return true;
 
                 ProcessNonVclNalUnit(context, nalType, nalSpan[1..]);
+                if (hasNextStartCode)
+                    state.ResumeOffset = searchOffset;
                 continue;
             }
 
             if (nalType == AvcNalUnitType.ACCESS_UNIT_DELIMITER)
             {
-                audCount++;
+                if (!hasNextStartCode && !isCompleteBuffer)
+                    return true;
+
+                state.AudCount++;
                 // Stop before a second picture/field in the same PES packet (e.g. PAFF I+P field pair).
-                if (audCount > 1 && (tag is not null || audFallbackTag is not null))
+                if (state.AudCount > 1 && (tag is not null || state.AudFallbackTag is not null))
                     break;
 
-                if (audFallbackTag is null && nalSpan.Length >= 2)
-                    audFallbackTag = ParseAudPrimaryPicType(nalSpan[1]);
+                if (state.AudFallbackTag is null && nalSpan.Length >= 2)
+                    state.AudFallbackTag = ParseAudPrimaryPicType(nalSpan[1]);
 
+                if (hasNextStartCode)
+                    state.ResumeOffset = searchOffset;
                 continue;
             }
 
             if (nalType == AvcNalUnitType.PREFIX_NAL_UNIT)
             {
+                if (!hasNextStartCode && !isCompleteBuffer)
+                    return true;
+
                 context.HasPrefixNalUnits = true;
+                if (hasNextStartCode)
+                    state.ResumeOffset = searchOffset;
                 continue;
             }
 
             if (!IsPrimaryVclSliceNal(nalType))
+            {
+                if (hasNextStartCode)
+                    state.ResumeOffset = searchOffset;
                 continue;
+            }
 
             // Ensure the slice header is not truncated at the 4 KB fast-path boundary.
             if (!hasNextStartCode && !isCompleteBuffer && nalSpan.Length < SliceHeaderMaxBytes)
@@ -615,25 +599,34 @@ public static class TSCodecAVC
             {
                 var sliceTag = ParseSliceHeader(context, nalSpan[1..], nalType, out var isFirstMbInSlice);
                 if (sliceTag is null)
+                {
+                    if (hasNextStartCode)
+                        state.ResumeOffset = searchOffset;
                     continue;
+                }
 
                 if (isFirstMbInSlice)
                 {
                     tag = sliceTag;
+                    if (hasNextStartCode)
+                        state.ResumeOffset = searchOffset;
                     if (!inspectLeaderMetadata || !isCompleteBuffer)
                         return false;
                 }
                 else
                 {
-                    nonFirstMbSliceFallbackTag ??= sliceTag;
+                    state.NonFirstMbSliceFallbackTag ??= sliceTag;
                 }
             }
+
+            if (hasNextStartCode)
+                state.ResumeOffset = searchOffset;
         }
 
         if (tag is null && !isCompleteBuffer)
             return true;
 
-        tag ??= nonFirstMbSliceFallbackTag ?? audFallbackTag;
+        tag ??= state.NonFirstMbSliceFallbackTag ?? state.AudFallbackTag;
         return false;
     }
 
@@ -732,7 +725,7 @@ public static class TSCodecAVC
             or AvcNalUnitType.CODED_SLICE_IDR;
 
     // ITU-T H.264 Table 7-5: primary_pic_type in access_unit_delimiter_rbsp()
-    private static string? ParseAudPrimaryPicType(byte audPayloadByte) =>
+    internal static string? ParseAudPrimaryPicType(byte audPayloadByte) =>
         (audPayloadByte >> 5) switch
         {
             0 or 3 or 5 => "I", // I; SI; I, SI
@@ -819,13 +812,30 @@ public static class TSCodecAVC
         return tag;
     }
 
-    // NAL 7 - seq_parameter_set_data() (ITU-T H.264 7.3.2.1.1)
+    // NAL 7 - seq_parameter_set_rbsp() (ITU-T H.264 7.3.2.1)
     private static void ParseSeqParameterSet(ReadOnlySpan<byte> rbsp, ExtendedDataSet context)
     {
         if (rbsp.Length < 4)
             return;
 
         var reader = new RbspBitReader(rbsp);
+        if (!TryParseSeqParameterSetData(ref reader, out var sps) ||
+            sps is null ||
+            !reader.ValidateRbspTrailingBits())
+        {
+            return;
+        }
+
+        var previous = context.SeqParameterSets[sps.SpsId];
+        context.SeqParameterSets[sps.SpsId] = sps;
+        if (previous != sps)
+            context.MetadataDirty = true;
+    }
+
+    // seq_parameter_set_data() (ITU-T H.264 7.3.2.1.1) - shared by AVC SPS (NAL 7) and MVC Subset SPS (NAL 15)
+    internal static bool TryParseSeqParameterSetData(ref RbspBitReader reader, out SeqParameterSet? sps)
+    {
+        sps = null;
 
         if (!reader.TryReadBits(8, out var profileIdcRaw) ||
             !reader.TryReadBits(8, out var constraintByteRaw) ||
@@ -833,7 +843,7 @@ public static class TSCodecAVC
             !reader.TryReadUe(out var spsId) ||
             spsId >= MaxSpsCount)
         {
-            return;
+            return false;
         }
 
         var profileIdc = (byte)profileIdcRaw;
@@ -850,18 +860,18 @@ public static class TSCodecAVC
         if (HasHighProfileChromaHeader(profileIdc))
         {
             if (!reader.TryReadUe(out var chromaFormatRaw) || chromaFormatRaw > 3)
-                return;
+                return false;
 
             chromaFormatIdc = (byte)chromaFormatRaw;
             if (chromaFormatIdc == 3 && !reader.TryReadBit(out separateColourPlaneFlag))
-                return;
+                return false;
 
             if (!reader.TryReadUe(out var bitDepthLumaRaw) || bitDepthLumaRaw > 6 ||
                 !reader.TryReadUe(out var bitDepthChromaRaw) || bitDepthChromaRaw > 6 ||
                 !reader.TryReadBit(out qpPrimeYZeroTransformBypassFlag) ||
                 !reader.TryReadBit(out seqScalingMatrixPresentFlag))
             {
-                return;
+                return false;
             }
 
             bitDepthLumaMinus8 = (byte)bitDepthLumaRaw;
@@ -873,10 +883,10 @@ public static class TSCodecAVC
                 for (var i = 0; i < scalingListCount; i++)
                 {
                     if (!reader.TryReadBit(out var scalingListPresent))
-                        return;
+                        return false;
 
                     if (scalingListPresent && !TrySkipScalingList(ref reader, i < 6 ? 16 : 64))
-                        return;
+                        return false;
                 }
             }
         }
@@ -884,7 +894,7 @@ public static class TSCodecAVC
         if (!reader.TryReadUe(out var log2MaxFrameNumMinus4) || log2MaxFrameNumMinus4 > 12 ||
             !reader.TryReadUe(out var picOrderCntType) || picOrderCntType > 2)
         {
-            return;
+            return false;
         }
 
         byte log2MaxPicOrderCntLsbMinus4 = 0;
@@ -893,7 +903,7 @@ public static class TSCodecAVC
             case 0:
             {
                 if (!reader.TryReadUe(out var pocLsb) || pocLsb > 12)
-                    return;
+                    return false;
 
                 log2MaxPicOrderCntLsbMinus4 = (byte)pocLsb;
                 break;
@@ -907,13 +917,13 @@ public static class TSCodecAVC
                     !reader.TryReadUe(out var numRefFramesInPocCycle) ||
                     numRefFramesInPocCycle > MaxRefFramesInPocCycle)
                 {
-                    return;
+                    return false;
                 }
 
                 for (var i = 0U; i < numRefFramesInPocCycle; i++)
                 {
                     if (!reader.TrySkipSe()) // offset_for_ref_frame[i]
-                        return;
+                        return false;
                 }
 
                 break;
@@ -926,17 +936,17 @@ public static class TSCodecAVC
             !reader.TryReadUe(out var picHeightInMapUnitsMinus1) ||
             !reader.TryReadBit(out var frameMbsOnlyFlag))
         {
-            return;
+            return false;
         }
 
         var mbAdaptiveFrameFieldFlag = false;
         if (!frameMbsOnlyFlag && !reader.TryReadBit(out mbAdaptiveFrameFieldFlag))
-            return;
+            return false;
 
         if (!reader.TryReadBit(out var direct8X8InferenceFlag) ||
             !reader.TryReadBit(out var frameCroppingFlag))
         {
-            return;
+            return false;
         }
 
         var cropLeft = 0U;
@@ -950,21 +960,18 @@ public static class TSCodecAVC
                 !reader.TryReadUe(out cropTop) ||
                 !reader.TryReadUe(out cropBottom))
             {
-                return;
+                return false;
             }
         }
 
         if (!reader.TryReadBit(out var vuiPresent))
-            return;
+            return false;
 
         var vui = VuiParameters.Default;
         if (vuiPresent && !TryParseVuiParameters(ref reader, out vui))
-            return;
+            return false;
 
-        if (!reader.ValidateRbspTrailingBits())
-            return;
-
-        var sps = new SeqParameterSet(
+        sps = new SeqParameterSet(
             SpsId: (byte)spsId,
             ProfileIdc: profileIdc,
             Constraints: constraints,
@@ -990,10 +997,7 @@ public static class TSCodecAVC
             FrameCropBottomOffset: cropBottom,
             Vui: vui);
 
-        var previous = context.SeqParameterSets[spsId];
-        context.SeqParameterSets[spsId] = sps;
-        if (previous != sps)
-            context.MetadataDirty = true;
+        return true;
     }
 
     private static bool HasHighProfileChromaHeader(byte profileIdc) =>
@@ -1187,7 +1191,7 @@ public static class TSCodecAVC
     }
 
     // ITU-T H.264 Annex E.1.2: hrd_parameters()
-    private static bool TryParseHrdParameters(ref RbspBitReader reader, out HrdParameters? hrd)
+    internal static bool TryParseHrdParameters(ref RbspBitReader reader, out HrdParameters? hrd)
     {
         hrd = null;
 
@@ -1237,6 +1241,27 @@ public static class TSCodecAVC
     // NAL 8 - pic_parameter_set_rbsp() (ITU-T H.264 7.3.2.2)
     private static void ParsePicParameterSet(ReadOnlySpan<byte> rbsp, ExtendedDataSet context)
     {
+        if (!TryParsePicParameterSet(rbsp, context.SeqParameterSets, fallbackSpsTable: null, out var pps) ||
+            pps is null)
+        {
+            return;
+        }
+
+        context.PicParameterSets[pps.PpsId] = pps;
+        context.LastParsedPpsId = pps.PpsId;
+        if (context.ActiveSpsId < 0 && context.SeqParameterSets[pps.SpsId] is not null)
+        {
+            context.MetadataDirty = true;
+        }
+    }
+
+    internal static bool TryParsePicParameterSet(
+        ReadOnlySpan<byte> rbsp,
+        SeqParameterSet?[] primarySpsTable,
+        SeqParameterSet?[]? fallbackSpsTable,
+        out PicParameterSet? pps)
+    {
+        pps = null;
         var reader = new RbspBitReader(rbsp);
 
         if (!reader.TryReadUe(out var ppsId) || ppsId >= MaxPpsCount ||
@@ -1245,13 +1270,13 @@ public static class TSCodecAVC
             !reader.TryReadBit(out var bottomFieldPicOrderInFramePresentFlag) ||
             !reader.TryReadUe(out var numSliceGroupsMinus1) || numSliceGroupsMinus1 > MaxSliceGroupsMinus1)
         {
-            return;
+            return false;
         }
 
         if (numSliceGroupsMinus1 > 0)
         {
             if (!reader.TryReadUe(out var sliceGroupMapType) || sliceGroupMapType > 6)
-                return;
+                return false;
 
             switch (sliceGroupMapType)
             {
@@ -1259,7 +1284,7 @@ public static class TSCodecAVC
                     for (var i = 0U; i <= numSliceGroupsMinus1; i++)
                     {
                         if (!reader.TrySkipUe())
-                            return;
+                            return false;
                     }
                     break;
 
@@ -1267,23 +1292,23 @@ public static class TSCodecAVC
                     for (var i = 0U; i < numSliceGroupsMinus1; i++)
                     {
                         if (!reader.TrySkipUe() || !reader.TrySkipUe())
-                            return;
+                            return false;
                     }
                     break;
 
                 case 3 or 4 or 5:
                     if (!reader.TrySkipBits(1) || !reader.TrySkipUe())
-                        return;
+                        return false;
                     break;
 
                 case 6:
                     if (!reader.TryReadUe(out var picSizeInMapUnitsMinus1))
-                        return;
+                        return false;
 
                     var groupIdBits = BitOperations.Log2(numSliceGroupsMinus1) + 1;
                     var totalBits = (picSizeInMapUnitsMinus1 + 1L) * groupIdBits;
                     if (!reader.TrySkipBits(totalBits))
-                        return;
+                        return false;
                     break;
             }
         }
@@ -1299,7 +1324,7 @@ public static class TSCodecAVC
             !reader.TryReadBit(out var constrainedIntraPredFlag) ||
             !reader.TryReadBit(out var redundantPicCntPresentFlag))
         {
-            return;
+            return false;
         }
 
         var transform8X8ModeFlag = false;
@@ -1308,12 +1333,12 @@ public static class TSCodecAVC
             if (!reader.TryReadBit(out transform8X8ModeFlag) ||
                 !reader.TryReadBit(out var picScalingMatrixPresentFlag))
             {
-                return;
+                return false;
             }
 
             if (picScalingMatrixPresentFlag)
             {
-                var referencedSps = context.SeqParameterSets[spsId];
+                var referencedSps = primarySpsTable[spsId] ?? fallbackSpsTable?[spsId];
                 var chromaFormatIdc = referencedSps?.ChromaFormatIdc ?? 1;
                 var readerBeforeScaling = reader;
 
@@ -1322,7 +1347,7 @@ public static class TSCodecAVC
                     !reader.ValidateRbspTrailingBits())
                 {
                     if (referencedSps is not null || !transform8X8ModeFlag)
-                        return;
+                        return false;
 
                     // Out-of-order 4:4:4 PPS arriving before its SPS has 12 scaling lists instead of 8.
                     reader = readerBeforeScaling;
@@ -1330,7 +1355,7 @@ public static class TSCodecAVC
                         !reader.TryReadSe(out _) ||
                         !reader.ValidateRbspTrailingBits())
                     {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -1339,16 +1364,16 @@ public static class TSCodecAVC
                 if (!reader.TryReadSe(out _) || // second_chroma_qp_index_offset
                     !reader.ValidateRbspTrailingBits())
                 {
-                    return;
+                    return false;
                 }
             }
         }
         else if (!reader.ValidateRbspTrailingBits())
         {
-            return;
+            return false;
         }
 
-        context.PicParameterSets[ppsId] = new PicParameterSet(
+        pps = new PicParameterSet(
             PpsId: (byte)ppsId,
             SpsId: (byte)spsId,
             EntropyCodingModeFlag: entropyCodingModeFlag,
@@ -1365,11 +1390,7 @@ public static class TSCodecAVC
             RedundantPicCntPresentFlag: redundantPicCntPresentFlag,
             Transform8X8ModeFlag: transform8X8ModeFlag);
 
-        context.LastParsedPpsId = (int)ppsId;
-        if (context.ActiveSpsId < 0 && context.SeqParameterSets[spsId] is not null)
-        {
-            context.MetadataDirty = true;
-        }
+        return true;
     }
 
     private static bool TrySkipPpsScalingMatrices(
@@ -1693,7 +1714,7 @@ public static class TSCodecAVC
         }
     }
 
-    private static string FormatEncodingProfile(byte profileIdc, ConstraintFlags constraints, byte levelIdc)
+    internal static string FormatEncodingProfile(byte profileIdc, ConstraintFlags constraints, byte levelIdc)
     {
         var profile = profileIdc switch
         {
